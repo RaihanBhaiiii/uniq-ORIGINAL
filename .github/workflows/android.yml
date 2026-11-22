@@ -50,7 +50,8 @@ jobs:
         run: cargo test --manifest-path native-adblock/Cargo.toml --test blocking_smoke
 
       - name: Build Android native libraries
-        run: cargo ndk -t arm64-v8a -t armeabi-v7a --platform 24 -o app/src/main/jniLibs build --release --manifest-path native-adblock/Cargo.toml
+        working-directory: native-adblock
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a --platform 24 -o ../app/src/main/jniLibs build --release
 
       - name: Build installable debug APK
         run: gradle :app:assembleDebug
