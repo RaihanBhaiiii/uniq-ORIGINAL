@@ -1,0 +1,14 @@
+[package]
+name = "uniqadblock"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+
+[lib]
+name = "uniqadblock"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+adblock = { version = "=0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+jni = "0.21.1"
+serde_json = "1.0"
