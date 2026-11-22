@@ -12,6 +12,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -75,33 +77,24 @@ jobs:
             app/build/outputs/apk/release/app-release.apk
           rm -f "$signing_key"
 
-      - name: Upload signed APK to Catbox
+      - name: Publish signed APK as a private GitHub Release asset
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           apk="app/build/outputs/apk/release/app-release.apk"
           test -s "$apk"
-          echo "APK size: $(du -h "$apk" | cut -f1)"
-          response_file="$(mktemp)"
-          trap 'rm -f "$response_file"' EXIT
-          if ! http_code="$(curl --silent --show-error --retry 3 --retry-all-errors --retry-delay 5 --max-time 180 \
-            --output "$response_file" --write-out '%{http_code}' \
-            -F 'reqtype=fileupload' \
-            -F "fileToUpload=@${apk}" \
-            https://catbox.moe/user/api.php)"; then
-            echo "Catbox request failed:" >&2
-            cat "$response_file" >&2 || true
-            exit 1
-          fi
-          response="$(cat "$response_file")"
-          if [[ "$http_code" != "200" ]]; then
-            printf 'Catbox returned HTTP %s: %s\n' "$http_code" "$response" >&2
-            exit 1
-          fi
-          if [[ "$response" != https://files.catbox.moe/* ]]; then
-            echo "Catbox upload failed: $response" >&2
-            exit 1
-          fi
-          echo "### Signed APK uploaded to Catbox" >> "$GITHUB_STEP_SUMMARY"
-          echo "$response" >> "$GITHUB_STEP_SUMMARY"
-          echo "Catbox download URL: $response"
+          tag="apk-build-${GITHUB_RUN_NUMBER}"
+          asset="$RUNNER_TEMP/uniq-browser.apk"
+          cp "$apk" "$asset"
+          gh release create "$tag" "$asset" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Uniq Browser APK build ${GITHUB_RUN_NUMBER}" \
+            --notes "Signed with a temporary per-run key. Uninstall before installing a build signed with a different key." \
+            --prerelease \
+            --target "$GITHUB_SHA"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/uniq-browser.apk"
+          echo "### Signed APK download" >> "$GITHUB_STEP_SUMMARY"
+          echo "$url" >> "$GITHUB_STEP_SUMMARY"
+          echo "Download URL: $url"
