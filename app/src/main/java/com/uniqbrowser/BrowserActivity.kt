@@ -180,8 +180,27 @@ class BrowserActivity : Activity() {
     private var suggestRunnable: Runnable? = null
     private var suggestToken = 0
 
-    private val browserUserAgent =
-        "Mozilla/5.0 (Linux; Android 14; Uniq) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+    // WebView's stock UA carries legacy tokens ("Version/4.0", "; wv") and an old Chrome
+    // number, which makes Google serve its ancient basic-HTML results page. Report a plain
+    // modern mobile Chrome UA built from the real engine version instead.
+    private val browserUserAgent: String by lazy {
+        val real = try {
+            WebSettings.getDefaultUserAgent(this)
+        } catch (_: Throwable) {
+            ""
+        }
+        val major = Regex("Chrome/(\\d+)").find(real)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        if (major >= 120) {
+            real.replace("; wv)", ")").replace("; wv;", ";").replace(" Version/4.0", "")
+        } else {
+            val android = Build.VERSION.RELEASE?.takeIf { it.isNotBlank() } ?: "14"
+            val model = (Build.MODEL ?: "")
+                .replace(';', ' ').replace(')', ' ').replace('(', ' ')
+                .trim().ifEmpty { "K" }
+            "Mozilla/5.0 (Linux; Android $android; $model) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         loadPreferences()
@@ -510,6 +529,7 @@ class BrowserActivity : Activity() {
                 setBackgroundColor(Color.WHITE)
             }
             settings.javaScriptEnabled = true
+            settings.userAgentString = browserUserAgent
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
             settings.allowContentAccess = false
@@ -884,90 +904,6 @@ class BrowserActivity : Activity() {
             }).catch(function(error){ if (details.onerror) details.onerror(error); });
           };
           window.GM_notification = function(title, text){ if (window.console) console.info(title + ': ' + text); };
-        })();
-    """.trimIndent()
-
-    private val BUILT_IN_VIDEO_SCRIPT = """
-        // ==UserScript==
-        // @name         Universal Video Downloader
-        // @namespace    uniq
-        // @version      1.0
-        // @description  Adds a download button to videos on any website
-        // @match        *://*/*
-        // @grant        GM_download
-        // @run-at       document-end
-        // ==/UserScript==
-        (function () {
-          if (window.__uniqVideoDownloader) return;
-          window.__uniqVideoDownloader = true;
-
-          var button = document.createElement('button');
-          button.textContent = 'Download video';
-          button.style.cssText = 'position:fixed;right:14px;bottom:96px;z-index:2147483647;background:#1a73e8;color:#fff;border:0;border-radius:22px;padding:11px 16px;font:600 13px system-ui,sans-serif;box-shadow:0 8px 20px rgba(0,0,0,.35);display:none;cursor:pointer;';
-
-          var status = document.createElement('div');
-          status.style.cssText = 'position:fixed;right:14px;bottom:146px;z-index:2147483647;background:#111;color:#fff;border-radius:10px;padding:8px 12px;font:500 12px system-ui,sans-serif;display:none;max-width:70vw;';
-
-          var showStatus = function (message) {
-            status.textContent = message;
-            status.style.display = 'block';
-            setTimeout(function () { status.style.display = 'none'; }, 4000);
-          };
-
-          var bestSource = function () {
-            var videos = document.querySelectorAll('video');
-            var stream = '';
-            for (var i = 0; i < videos.length; i++) {
-              var video = videos[i];
-              var candidates = [];
-              if (video.currentSrc) candidates.push(video.currentSrc);
-              if (video.src) candidates.push(video.src);
-              var sources = video.querySelectorAll('source');
-              for (var s = 0; s < sources.length; s++) {
-                if (sources[s].src) candidates.push(sources[s].src);
-              }
-              for (var c = 0; c < candidates.length; c++) {
-                var value = candidates[c];
-                if (/^https?:/i.test(value) && !/\.m3u8/i.test(value)) return value;
-              }
-              for (var h = 0; h < candidates.length; h++) {
-                if (/^https?:/i.test(candidates[h])) stream = candidates[h];
-              }
-            }
-            return stream;
-          };
-
-          var refresh = function () {
-            var has = document.querySelector('video, audio') !== null;
-            button.style.display = has ? 'block' : 'none';
-          };
-
-          button.addEventListener('click', function () {
-            var url = bestSource();
-            if (!url) { showStatus('This video is streamed, so it has no single file to save.'); return; }
-            var name = '';
-            try {
-              var parts = url.split('?')[0].split('#')[0].split('/');
-              name = parts[parts.length - 1] || 'video';
-              if (name.indexOf('.') < 0) name = name + '.mp4';
-            } catch (e) { name = 'video.mp4'; }
-            if (/\.m3u8/i.test(url)) { showStatus('This is a stream playlist, not a single file.'); return; }
-            if (window.GM_download) window.GM_download({ url: url, name: name });
-            showStatus('Saving ' + name);
-          });
-
-          var attach = function () {
-            if (!document.body) return;
-            if (!button.parentNode) document.body.appendChild(button);
-            if (!status.parentNode) document.body.appendChild(status);
-            refresh();
-          };
-
-          attach();
-          setInterval(refresh, 1500);
-          try {
-            new MutationObserver(refresh).observe(document.documentElement, { childList: true, subtree: true });
-          } catch (e) {}
         })();
     """.trimIndent()
 
@@ -2149,12 +2085,14 @@ class BrowserActivity : Activity() {
         userScripts = scripts.toMutableList()
     }
 
-    private fun seedUserScripts() {
-        if (prefs.getBoolean(KEY_USERSCRIPTS_SEEDED, false)) return
-        prefs.edit().putBoolean(KEY_USERSCRIPTS_SEEDED, true).apply()
-        if (loadUserScripts().isNotEmpty()) return
-        val script = parseUserScript(BUILT_IN_VIDEO_SCRIPT, "Universal Video Downloader") ?: return
-        saveUserScripts(listOf(script))
+    // Drop the old preloaded example script from devices that already stored it.
+    private fun removeExampleUserScript() {
+        val scripts = loadUserScripts()
+        val kept = scripts.filterNot { script ->
+            script.name.equals("Universal Video Downloader", ignoreCase = true) &&
+                script.source.contains("__uniqVideoDownloader")
+        }
+        if (kept.size != scripts.size) saveUserScripts(kept)
     }
 
     private fun parseUserScript(code: String, fallbackName: String): UserScript? {
@@ -2640,8 +2578,8 @@ class BrowserActivity : Activity() {
         themeMode = prefs.getInt(KEY_THEME, THEME_SYSTEM)
         blockerEnabled = prefs.getBoolean(KEY_BLOCKING, true)
         shortcuts = loadShortcuts()
-        seedUserScripts()
         userScripts = loadUserScripts()
+        removeExampleUserScript()
     }
 
     private fun saveSession() {
@@ -3185,7 +3123,6 @@ class BrowserActivity : Activity() {
         const val KEY_SHORTCUTS = "shortcuts"
         const val KEY_DOWNLOADS = "download_ids"
         const val KEY_USERSCRIPTS = "userscripts"
-        const val KEY_USERSCRIPTS_SEEDED = "userscripts_seeded"
         const val HISTORY_LIMIT = 300
         const val THEME_SYSTEM = 0
         const val THEME_LIGHT = 1
