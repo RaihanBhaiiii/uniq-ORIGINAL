@@ -14,6 +14,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy-pages.outputs.page_url }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -98,3 +103,29 @@ jobs:
           echo "### Signed APK download" >> "$GITHUB_STEP_SUMMARY"
           echo "$url" >> "$GITHUB_STEP_SUMMARY"
           echo "Download URL: $url"
+
+      - name: Assemble the download page
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          apk="app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk"
+          mkdir -p public
+          cp site/index.html public/index.html
+          cp "$apk" public/uniq-browser.apk
+          cp app/src/main/res/mipmap-xxxhdpi/ic_launcher.png public/icon.png
+          cat > public/build.json <<EOF
+          {"run": ${GITHUB_RUN_NUMBER}, "sha": "${GITHUB_SHA:0:7}", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "size": $(stat -c%s "$apk")}
+          EOF
+          cat public/build.json
+
+      - name: Upload the download page
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+      - name: Deploy to GitHub Pages
+        id: deploy-pages
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Uniq Browser — APK download</title>
+<meta name="theme-color" content="#0B4FD4">
+<link rel="icon" href="icon.png">
+<style>
+  :root {
+    --blue: #0B4FD4;
+    --blue-dark: #0A46C8;
+    --ink: #101828;
+    --muted: #5A6478;
+    --card: #ffffff;
+    --line: #E3E8F0;
+    --page: #F4F7FC;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #F2F5FA;
+      --muted: #9AA6BC;
+      --card: #131A26;
+      --line: #24303F;
+      --page: #0B1118;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--page);
+    color: var(--ink);
+    font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+    padding: 32px 20px 56px;
+  }
+  main { width: 100%; max-width: 560px; }
+  .mark {
+    display: block;
+    width: 88px;
+    height: 88px;
+    border-radius: 22px;
+    box-shadow: 0 10px 26px rgba(11, 79, 212, .28);
+  }
+  h1 {
+    font-size: 30px;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    margin: 20px 0 6px;
+  }
+  .tag { margin: 0 0 26px; color: var(--muted); }
+  .btn {
+    display: block;
+    background: var(--blue);
+    color: #fff;
+    text-decoration: none;
+    text-align: center;
+    font-weight: 600;
+    font-size: 17px;
+    padding: 16px 22px;
+    border-radius: 14px;
+    box-shadow: 0 8px 20px rgba(11, 79, 212, .26);
+    transition: background .15s ease, transform .15s ease;
+  }
+  .btn:hover { background: var(--blue-dark); }
+  .btn:active { transform: translateY(1px); }
+  .meta {
+    margin: 12px 2px 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 18px 20px;
+    margin-top: 24px;
+  }
+  h2 {
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: .08em;
+    color: var(--muted);
+    margin: 0 0 12px;
+  }
+  ol, ul { margin: 0; padding-left: 20px; }
+  li + li { margin-top: 8px; }
+  li { color: var(--ink); }
+  .warn { border-color: #F0C36D; background: #FFF8E8; color: #6B4E00; }
+  @media (prefers-color-scheme: dark) {
+    .warn { background: #2A2110; border-color: #6B5320; color: #F0D79A; }
+  }
+  .warn p { margin: 0; font-size: 14px; }
+  footer {
+    margin-top: 28px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  code {
+    font: 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: rgba(125, 145, 175, .16);
+    padding: 1px 5px;
+    border-radius: 5px;
+  }
+</style>
+</head>
+<body>
+<main>
+  <img class="mark" src="icon.png" alt="Uniq Browser icon">
+  <h1>Uniq Browser</h1>
+  <p class="tag">A lightweight, ad-blocking Android browser.</p>
+
+  <a class="btn" href="uniq-browser.apk" download>Download the latest APK</a>
+  <p class="meta" id="meta">Signed release build</p>
+
+  <section class="card">
+    <h2>How to install</h2>
+    <ol>
+      <li>Tap the download button and wait for the APK to finish saving.</li>
+      <li>Open the file from your Downloads or Files app.</li>
+      <li>If Android asks, allow your browser or file manager to install unknown apps.</li>
+      <li>Open Uniq Browser and start browsing.</li>
+    </ol>
+  </section>
+
+  <section class="card warn">
+    <p><strong>Updating:</strong> each build is signed with a temporary key, so a new APK cannot update an old install. Uninstall the previous Uniq Browser build first, then install the new one.</p>
+  </section>
+
+  <section class="card">
+    <h2>Requirements</h2>
+    <ul>
+      <li>Android 7.0 (API 24) or newer.</li>
+      <li>32-bit or 64-bit ARM device (<code>armeabi-v7a</code>, <code>arm64-v8a</code>).</li>
+    </ul>
+  </section>
+
+  <footer>
+    This page always serves the APK from the newest successful build of the main branch.
+  </footer>
+</main>
+<script>
+  fetch('build.json', { cache: 'no-store' })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (info) {
+      if (!info) return;
+      var mb = (info.size / (1024 * 1024)).toFixed(1);
+      var when = new Date(info.built);
+      var parts = [
+        'Build #' + info.run,
+        'commit ' + info.sha,
+        mb + ' MB',
+        isNaN(when) ? '' : when.toISOString().slice(0, 10)
+      ].filter(Boolean);
+      document.getElementById('meta').textContent = parts.join(' · ');
+    })
+    .catch(function () { /* keep the static label */ });
+</script>
+</body>
+</html>
