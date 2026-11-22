@@ -35,7 +35,9 @@ import android.util.LruCache
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
@@ -171,6 +173,28 @@ class BrowserActivity : Activity() {
     private val faviconCache = LruCache<String, Bitmap>(64)
     private var fullscreenHolder: FrameLayout? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var fullscreenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    private var fullscreenLandscape: Boolean? = null
+    private val fullscreenOrientationListener: OrientationEventListener by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (fullscreenHolder == null || orientation == ORIENTATION_UNKNOWN) return
+                // Only upright portrait and both landscape sides; reverse orientations are
+                // never requested, so fullscreen video can't turn upside down.
+                val landscape = orientation in 45..135 || orientation in 225..315
+                if (landscape == fullscreenLandscape) return
+                fullscreenLandscape = landscape
+                try {
+                    requestedOrientation = if (landscape) {
+                        ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
     private var playbackActive = false
 
     private var userScripts = mutableListOf<UserScript>()
@@ -224,16 +248,21 @@ class BrowserActivity : Activity() {
     private fun applySystemBars() {
         window.statusBarColor = bg
         window.navigationBarColor = bg
-        var flags = window.decorView.systemUiVisibility
-        flags = flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
-        if (Build.VERSION.SDK_INT >= 26) {
-            flags = flags and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
-        }
+        // Rebuild the flag set from scratch so leaving a video fullscreen drops every
+        // immersive/fullscreen bit and the status bar (clock, battery, wifi) comes back.
+        var flags = 0
+        window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         if (!darkMode) {
             flags = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
             if (Build.VERSION.SDK_INT >= 26) flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         }
         window.decorView.systemUiVisibility = flags
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                window.insetsController?.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun buildBrowserUi() {
@@ -2976,9 +3005,15 @@ class BrowserActivity : Activity() {
         holder.addView(view, FrameLayout.LayoutParams(-1, -1))
         root.addView(holder, FrameLayout.LayoutParams(-1, -1))
         fullscreenHolder = holder
-        // Follow the device sensor even when the system auto-rotate switch is off.
+        // Follow the phone even when the system auto-rotate switch is off, but only between
+        // upright portrait and the two landscape sides (never reverse/upside down).
+        fullscreenOrientation = requestedOrientation
+        fullscreenLandscape = null
         try {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+            if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            }
+            fullscreenOrientationListener.enable()
         } catch (_: Throwable) {
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -3013,7 +3048,12 @@ class BrowserActivity : Activity() {
         }
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         try {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            fullscreenOrientationListener.disable()
+        } catch (_: Throwable) {
+        }
+        fullscreenLandscape = null
+        try {
+            requestedOrientation = fullscreenOrientation
         } catch (_: Throwable) {
         }
         if (::topBar.isInitialized) {
