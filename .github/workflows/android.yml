@@ -12,6 +12,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -75,10 +77,16 @@ jobs:
             app/build/outputs/apk/release/app-release.apk
           rm -f "$signing_key"
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: uniq-browser-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: error
-          retention-days: 14
+      - name: Publish APK as a private GitHub Release asset
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="apk-build-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" \
+            app/build/outputs/apk/release/app-release.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Uniq Browser APK build ${GITHUB_RUN_NUMBER}" \
+            --notes "Signed with a temporary per-run key. Uninstall before installing a build signed with a different key." \
+            --prerelease \
+            --target "$GITHUB_SHA"
