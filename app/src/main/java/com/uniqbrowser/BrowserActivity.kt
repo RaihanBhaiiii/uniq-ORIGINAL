@@ -34,6 +34,7 @@ import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -152,6 +153,7 @@ class BrowserActivity : Activity() {
     private val faviconCache = LruCache<String, Bitmap>(64)
     private var fullscreenHolder: FrameLayout? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var playbackActive = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         loadPreferences()
@@ -445,6 +447,7 @@ class BrowserActivity : Activity() {
             topMargin = dp(18)
         })
 
+        animateHomeIn(column)
         scroll.addView(column)
         return scroll
     }
@@ -469,6 +472,7 @@ class BrowserActivity : Activity() {
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             if (tab.incognito) settings.cacheMode = WebSettings.LOAD_NO_CACHE
             if (Build.VERSION.SDK_INT >= 26) settings.safeBrowsingEnabled = true
+            addJavascriptInterface(PlaybackBridge(), "UniqPlayback")
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
             attachScrollHide(this)
             setOnTouchListener { view, event ->
@@ -534,7 +538,7 @@ class BrowserActivity : Activity() {
                     super.onPageFinished(view, url)
                     this@BrowserActivity.progress.visibility = View.GONE
                     hideRefreshIndicator()
-                    if (url != null && blockerReady && blockerEnabled) injectPageRules(view, url)
+                    if (url != null) injectPageRules(view, url)
                     if (url != null && !tab.incognito) recordHistory(url, tab.title)
                 }
             }
@@ -662,8 +666,7 @@ class BrowserActivity : Activity() {
         tab.startScript?.remove()
         tab.startScript = null
         tab.documentStartReady = false
-        if (!blockerReady || !blockerEnabled) return
-        val script = buildInjectionScript(url)
+        val script = buildPageScript(url)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             try {
                 val uri = Uri.parse(url)
@@ -725,9 +728,61 @@ class BrowserActivity : Activity() {
         ins.adsbygoogle,.adsbygoogle,[id^="google_ads_"],[id^="div-gpt-ad"],[id^="ad-slot-"],[data-ad-client],[data-ad-slot],iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"],iframe[src*="/ads/"],.ad-slot,.ad-container,.ad-wrapper,.sponsored-ad{display:none !important;}
     """.trimIndent()
 
+    private fun buildPageScript(url: String): String {
+        val adblock = if (blockerReady && blockerEnabled) buildInjectionScript(url) else ""
+        return PLAYBACK_SCRIPT + "\n" + adblock
+    }
+
+    private val PLAYBACK_SCRIPT = """
+        (function(){
+          try {
+            if (window.__uniqBackgroundPlay) return;
+            window.__uniqBackgroundPlay = true;
+            var force = function(target, name, value){
+              try { Object.defineProperty(target, name, { configurable: true, get: function(){ return value; } }); } catch(e) {}
+            };
+            force(Document.prototype, 'hidden', false);
+            force(Document.prototype, 'visibilityState', 'visible');
+            force(Document.prototype, 'webkitHidden', false);
+            force(Document.prototype, 'webkitVisibilityState', 'visible');
+            try {
+              Object.defineProperty(document, 'hidden', { configurable: true, get: function(){ return false; } });
+              Object.defineProperty(document, 'visibilityState', { configurable: true, get: function(){ return 'visible'; } });
+              Object.defineProperty(document, 'onvisibilitychange', { configurable: true, get: function(){ return null; }, set: function(){} });
+            } catch(e) {}
+            var realAdd = EventTarget.prototype.addEventListener;
+            EventTarget.prototype.addEventListener = function(type, listener, options){
+              if (type === 'visibilitychange' || type === 'webkitvisibilitychange' || type === 'pagehide') return;
+              return realAdd.call(this, type, listener, options);
+            };
+            var bridge = window.UniqPlayback;
+            if (!bridge) return;
+            var last = null;
+            var report = function(){
+              var playing = false;
+              try {
+                var media = document.querySelectorAll('video,audio');
+                for (var i = 0; i < media.length; i++) {
+                  var item = media[i];
+                  if (!item.paused && !item.ended && !item.muted) { playing = true; break; }
+                }
+              } catch(e) {}
+              if (playing === last) return;
+              last = playing;
+              try { bridge.setPlaying(playing); } catch(e) {}
+            };
+            ['play','playing','pause','ended','emptied','volumechange'].forEach(function(name){
+              document.addEventListener(name, function(){ setTimeout(report, 400); }, true);
+            });
+            setInterval(report, 5000);
+            report();
+          } catch(e) {}
+        })();
+    """.trimIndent()
+
     private fun injectPageRules(view: WebView?, url: String) {
-        if (view == null || !blockerReady) return
-        view.evaluateJavascript(buildInjectionScript(url), null)
+        if (view == null) return
+        view.evaluateJavascript(buildPageScript(url), null)
     }
 
     private fun classifyRequest(request: WebResourceRequest, headers: Map<String, String>): String {
@@ -887,12 +942,48 @@ class BrowserActivity : Activity() {
     private fun showOverlay(overlay: View) {
         activeOverlay?.let { previous -> if (previous !== overlay) root.removeView(previous) }
         activeOverlay = overlay
+        overlay.alpha = 0f
         root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        overlay.animate().alpha(1f).setDuration(160).start()
     }
 
     private fun hideOverlay(overlay: View) {
         if (activeOverlay === overlay) activeOverlay = null
-        root.removeView(overlay)
+        overlay.isClickable = false
+        overlay.animate().alpha(0f).setDuration(120).withEndAction {
+            try {
+                root.removeView(overlay)
+            } catch (_: Throwable) {
+            }
+        }.start()
+    }
+
+    private fun animatePanelIn(panel: View) {
+        panel.alpha = 0f
+        panel.translationY = dp(26).toFloat()
+        panel.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(220)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+
+    private fun animateHomeIn(column: LinearLayout) {
+        column.post {
+            for (index in 0 until column.childCount) {
+                val child = column.getChildAt(index)
+                child.alpha = 0f
+                child.translationY = dp(16).toFloat()
+                child.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setStartDelay((index * 40).toLong())
+                    .setDuration(240)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            }
+        }
     }
 
     private fun showTabSwitcher() {
@@ -984,6 +1075,7 @@ class BrowserActivity : Activity() {
         scroll.addView(list)
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -1302,6 +1394,7 @@ class BrowserActivity : Activity() {
         }
 
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -1372,6 +1465,7 @@ class BrowserActivity : Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(14))
             background = rounded(surface, dp(16))
             isClickable = true
+            foreground = selectableForeground()
             setOnClickListener { showDownloadsPanel() }
         }
         val header = LinearLayout(this).apply {
@@ -1463,6 +1557,7 @@ class BrowserActivity : Activity() {
         populateDownloads(overlay, list)
         scheduleDownloadsRefresh(overlay, list)
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -1485,6 +1580,7 @@ class BrowserActivity : Activity() {
                 setPadding(dp(14), dp(12), dp(14), dp(12))
                 background = rounded(surface, dp(14))
                 isClickable = true
+                foreground = selectableForeground()
                 setOnClickListener { openDownloaded(entry) }
                 setOnLongClickListener { confirmDeleteDownload(entry); true }
             }
@@ -1659,6 +1755,7 @@ class BrowserActivity : Activity() {
             setPadding(dp(14), dp(12), dp(14), dp(12))
             isClickable = true
             isFocusable = true
+            foreground = selectableForeground()
             setOnClickListener { action() }
         }
         row.addView(TextView(this).apply {
@@ -1761,6 +1858,41 @@ class BrowserActivity : Activity() {
         super.onPause()
     }
 
+    inner class PlaybackBridge {
+        @JavascriptInterface
+        fun setPlaying(playing: Boolean) {
+            runOnUiThread { onPlaybackChanged(playing) }
+        }
+    }
+
+    private fun onPlaybackChanged(playing: Boolean) {
+        if (playbackActive == playing) return
+        playbackActive = playing
+        if (playing) {
+            ensureNotificationPermission()
+            try {
+                val intent = Intent(this, PlaybackService::class.java)
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+                else startService(intent)
+            } catch (_: Throwable) {
+            }
+        } else {
+            try {
+                stopService(Intent(this, PlaybackService::class.java))
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED) return
+        try {
+            requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), REQ_NOTIFY)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun buildWordmark(): View {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1838,6 +1970,7 @@ class BrowserActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             isClickable = true
             isFocusable = true
+            foreground = selectableForeground()
         }
         val frame = FrameLayout(this).apply {
             background = circle(surface)
@@ -2168,6 +2301,11 @@ class BrowserActivity : Activity() {
 
     override fun onDestroy() {
         saveSession()
+        playbackActive = false
+        try {
+            stopService(Intent(this, PlaybackService::class.java))
+        } catch (_: Throwable) {
+        }
         tabs.forEach { tab ->
             tab.startScript?.remove()
             tab.webView?.stopLoading()
@@ -2190,5 +2328,6 @@ class BrowserActivity : Activity() {
         const val THEME_LIGHT = 1
         const val THEME_DARK = 2
         const val REQ_DOWNLOAD = 41
+        const val REQ_NOTIFY = 42
     }
 }
