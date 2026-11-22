@@ -25,8 +25,12 @@ import android.os.Build
 import android.provider.MediaStore
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.LruCache
 import android.view.Gravity
 import android.view.KeyEvent
@@ -127,6 +131,14 @@ class BrowserActivity : Activity() {
         val localUri: Uri?
     )
 
+    private data class UserScript(
+        val id: String,
+        val name: String,
+        val source: String,
+        val matches: List<String>,
+        val enabled: Boolean
+    )
+
     private val tabs = mutableListOf<BrowserTab>()
     private var activeTab = 0
     private var blockerReady = false
@@ -160,6 +172,16 @@ class BrowserActivity : Activity() {
     private var fullscreenHolder: FrameLayout? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var playbackActive = false
+
+    private var userScripts = mutableListOf<UserScript>()
+
+    private lateinit var suggestPanel: LinearLayout
+    private val suggestHandler = Handler(Looper.getMainLooper())
+    private var suggestRunnable: Runnable? = null
+    private var suggestToken = 0
+
+    private val browserUserAgent =
+        "Mozilla/5.0 (Linux; Android 14; Uniq) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         loadPreferences()
@@ -270,6 +292,14 @@ class BrowserActivity : Activity() {
         topBar.addView(View(this).apply { setBackgroundColor(divider) }, LinearLayout.LayoutParams(-1, 1))
 
         content.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+
+        suggestPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            elevation = dp(8).toFloat()
+            visibility = View.GONE
+        }
+        content.addView(suggestPanel, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
         root.addView(content, FrameLayout.LayoutParams(-1, -1))
 
         val spinner = FrameLayout(this).apply {
@@ -292,8 +322,19 @@ class BrowserActivity : Activity() {
             topBarHeight = topBar.height
             pageArea.setPadding(0, topBarHeight, 0, 0)
             topBar.translationY = 0f
+            (suggestPanel.layoutParams as? FrameLayout.LayoutParams)?.topMargin = topBarHeight
+            suggestPanel.requestLayout()
         }
-        address.setOnFocusChangeListener { _, hasFocus -> if (hasFocus) showToolbar() }
+        address.setOnFocusChangeListener { _, hasFocus ->
+            if (hasFocus) showToolbar() else hideSuggestions()
+        }
+        address.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(text: Editable?) {
+                updateSuggestions(text?.toString().orEmpty())
+            }
+        })
     }
 
     private fun startBlocker() {
@@ -480,6 +521,7 @@ class BrowserActivity : Activity() {
             if (Build.VERSION.SDK_INT >= 26) settings.safeBrowsingEnabled = true
             addJavascriptInterface(PlaybackBridge(), "UniqPlayback")
             addJavascriptInterface(ChromeBridge(), "UniqChrome")
+            addJavascriptInterface(DownloadBridge(), "UniqDownload")
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
             attachScrollHide(this)
             setOnTouchListener { view, event ->
@@ -581,24 +623,48 @@ class BrowserActivity : Activity() {
         }.also { tab.webView = it }
     }
 
-    private fun startDownload(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
+    private fun startDownload(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+        preferredName: String? = null
+    ) {
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
             Toast.makeText(this, "This link can't be downloaded", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (url.substringBefore('?').endsWith(".user.js", ignoreCase = true)) {
+            confirmUserScriptInstall(url)
             return
         }
         if (Build.VERSION.SDK_INT < 29 &&
             checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
         ) {
-            pendingDownload = arrayOf(url, userAgent, contentDisposition, mimeType)
+            pendingDownload = arrayOf(url, userAgent, contentDisposition, mimeType, preferredName)
             requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_DOWNLOAD)
             return
         }
-        enqueueDownload(url, userAgent, contentDisposition, mimeType)
+        enqueueDownload(url, userAgent, contentDisposition, mimeType, preferredName)
     }
 
-    private fun enqueueDownload(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
+    private fun enqueueDownload(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+        preferredName: String? = null
+    ) {
         try {
-            val name = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            val preferred = preferredName?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            val name = when {
+                preferred == null -> guessed
+                preferred.contains('.') -> preferred
+                else -> preferred + "." + guessed.substringAfterLast('.', "bin")
+            }
             val request = DownloadManager.Request(Uri.parse(url)).apply {
                 setTitle(name)
                 setDescription("Downloading from ${Uri.parse(url).host ?: "the web"}")
@@ -625,7 +691,7 @@ class BrowserActivity : Activity() {
         val data = pendingDownload
         pendingDownload = null
         if (data != null && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            enqueueDownload(data[0].orEmpty(), data[1], data[2], data[3])
+            enqueueDownload(data[0].orEmpty(), data[1], data[2], data[3], data.getOrNull(4))
         } else {
             Toast.makeText(this, "Storage permission is needed to save downloads", Toast.LENGTH_SHORT).show()
         }
@@ -743,7 +809,7 @@ class BrowserActivity : Activity() {
 
     private fun buildPageScript(url: String): String {
         val adblock = if (blockerReady && blockerEnabled) buildInjectionScript(url) else ""
-        return PLAYBACK_SCRIPT + "\n" + CHROME_SCRIPT + "\n" + adblock
+        return PLAYBACK_SCRIPT + "\n" + CHROME_SCRIPT + "\n" + userscriptBundle(url) + "\n" + adblock
     }
 
     private val CHROME_SCRIPT = """
@@ -784,6 +850,124 @@ class BrowserActivity : Activity() {
             setInterval(check, 700);
             check();
           } catch(e) {}
+        })();
+    """.trimIndent()
+
+    private val USERSCRIPT_SHIM = """
+        (function(){
+          if (window.__uniqUserScriptShim) return;
+          window.__uniqUserScriptShim = true;
+          window.unsafeWindow = window;
+          var store = window.localStorage;
+          window.GM_addStyle = function(css){
+            var style = document.createElement('style');
+            style.textContent = css;
+            (document.head || document.documentElement).appendChild(style);
+            return style;
+          };
+          window.GM_setValue = function(key, value){ try { store.setItem('uniq_gm__' + key, JSON.stringify(value)); } catch(e) {} };
+          window.GM_getValue = function(key, fallback){
+            try { var raw = store.getItem('uniq_gm__' + key); return raw === null ? fallback : JSON.parse(raw); } catch(e) { return fallback; }
+          };
+          window.GM_deleteValue = function(key){ try { store.removeItem('uniq_gm__' + key); } catch(e) {} };
+          window.GM_download = function(details){
+            try { window.UniqDownload.start(details.url || '', details.name || ''); } catch(e) {}
+          };
+          window.GM_openInTab = function(url){ window.open(url, '_blank'); };
+          window.GM_xmlhttpRequest = function(details){
+            var options = { method: details.method || 'GET', headers: details.headers || {} };
+            if (details.data) options.body = details.data;
+            fetch(details.url, options).then(function(response){
+              return response.text().then(function(text){
+                if (details.onload) details.onload({ status: response.status, responseText: text, finalUrl: response.url });
+              });
+            }).catch(function(error){ if (details.onerror) details.onerror(error); });
+          };
+          window.GM_notification = function(title, text){ if (window.console) console.info(title + ': ' + text); };
+        })();
+    """.trimIndent()
+
+    private val BUILT_IN_VIDEO_SCRIPT = """
+        // ==UserScript==
+        // @name         Universal Video Downloader
+        // @namespace    uniq
+        // @version      1.0
+        // @description  Adds a download button to videos on any website
+        // @match        *://*/*
+        // @grant        GM_download
+        // @run-at       document-end
+        // ==/UserScript==
+        (function () {
+          if (window.__uniqVideoDownloader) return;
+          window.__uniqVideoDownloader = true;
+
+          var button = document.createElement('button');
+          button.textContent = 'Download video';
+          button.style.cssText = 'position:fixed;right:14px;bottom:96px;z-index:2147483647;background:#1a73e8;color:#fff;border:0;border-radius:22px;padding:11px 16px;font:600 13px system-ui,sans-serif;box-shadow:0 8px 20px rgba(0,0,0,.35);display:none;cursor:pointer;';
+
+          var status = document.createElement('div');
+          status.style.cssText = 'position:fixed;right:14px;bottom:146px;z-index:2147483647;background:#111;color:#fff;border-radius:10px;padding:8px 12px;font:500 12px system-ui,sans-serif;display:none;max-width:70vw;';
+
+          var showStatus = function (message) {
+            status.textContent = message;
+            status.style.display = 'block';
+            setTimeout(function () { status.style.display = 'none'; }, 4000);
+          };
+
+          var bestSource = function () {
+            var videos = document.querySelectorAll('video');
+            var stream = '';
+            for (var i = 0; i < videos.length; i++) {
+              var video = videos[i];
+              var candidates = [];
+              if (video.currentSrc) candidates.push(video.currentSrc);
+              if (video.src) candidates.push(video.src);
+              var sources = video.querySelectorAll('source');
+              for (var s = 0; s < sources.length; s++) {
+                if (sources[s].src) candidates.push(sources[s].src);
+              }
+              for (var c = 0; c < candidates.length; c++) {
+                var value = candidates[c];
+                if (/^https?:/i.test(value) && !/\.m3u8/i.test(value)) return value;
+              }
+              for (var h = 0; h < candidates.length; h++) {
+                if (/^https?:/i.test(candidates[h])) stream = candidates[h];
+              }
+            }
+            return stream;
+          };
+
+          var refresh = function () {
+            var has = document.querySelector('video, audio') !== null;
+            button.style.display = has ? 'block' : 'none';
+          };
+
+          button.addEventListener('click', function () {
+            var url = bestSource();
+            if (!url) { showStatus('This video is streamed, so it has no single file to save.'); return; }
+            var name = '';
+            try {
+              var parts = url.split('?')[0].split('#')[0].split('/');
+              name = parts[parts.length - 1] || 'video';
+              if (name.indexOf('.') < 0) name = name + '.mp4';
+            } catch (e) { name = 'video.mp4'; }
+            if (/\.m3u8/i.test(url)) { showStatus('This is a stream playlist, not a single file.'); return; }
+            if (window.GM_download) window.GM_download({ url: url, name: name });
+            showStatus('Saving ' + name);
+          });
+
+          var attach = function () {
+            if (!document.body) return;
+            if (!button.parentNode) document.body.appendChild(button);
+            if (!status.parentNode) document.body.appendChild(status);
+            refresh();
+          };
+
+          attach();
+          setInterval(refresh, 1500);
+          try {
+            new MutationObserver(refresh).observe(document.documentElement, { childList: true, subtree: true });
+          } catch (e) {}
         })();
     """.trimIndent()
 
@@ -867,6 +1051,106 @@ class BrowserActivity : Activity() {
         }
     }
 
+    private fun updateSuggestions(raw: String) {
+        suggestRunnable?.let { suggestHandler.removeCallbacks(it) }
+        suggestRunnable = null
+        val query = raw.trim()
+        if (!::address.isInitialized || !address.hasFocus() || query.length < 2) {
+            hideSuggestions()
+            return
+        }
+        val token = ++suggestToken
+        val task = Runnable { fetchSuggestions(query, token) }
+        suggestRunnable = task
+        suggestHandler.postDelayed(task, 240)
+    }
+
+    private fun fetchSuggestions(query: String, token: Int) {
+        thread(name = "uniq-suggestions") {
+            val items = try {
+                querySuggestions(query)
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            runOnUiThread {
+                if (token != suggestToken || !address.hasFocus()) return@runOnUiThread
+                renderSuggestions(items)
+            }
+        }
+    }
+
+    private fun suggestionEndpoint(): String = when (searchEngine.name) {
+        "DuckDuckGo" -> "https://duckduckgo.com/ac/?type=list&q="
+        "Bing" -> "https://api.bing.com/osjson.aspx?query="
+        else -> "https://suggestqueries.google.com/complete/search?client=firefox&q="
+    }
+
+    private fun querySuggestions(query: String): List<String> {
+        val connection = (URL(suggestionEndpoint() + Uri.encode(query)).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 4000
+            readTimeout = 4000
+            setRequestProperty("User-Agent", browserUserAgent)
+            setRequestProperty("Accept", "application/json")
+        }
+        try {
+            if (connection.responseCode !in 200..299) return emptyList()
+            val body = connection.inputStream.bufferedReader().use { it.readText() }
+            val parsed = JSONArray(body)
+            val list = parsed.optJSONArray(1) ?: return emptyList()
+            val items = mutableListOf<String>()
+            for (index in 0 until list.length()) {
+                val value = list.optString(index).trim()
+                if (value.isNotEmpty() && !items.contains(value)) items.add(value)
+                if (items.size >= 6) break
+            }
+            return items
+        } finally {
+            try {
+                connection.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun renderSuggestions(items: List<String>) {
+        if (!::suggestPanel.isInitialized) return
+        suggestPanel.removeAllViews()
+        if (items.isEmpty()) {
+            suggestPanel.visibility = View.GONE
+            return
+        }
+        items.forEach { suggestion ->
+            suggestPanel.addView(TextView(this).apply {
+                text = suggestion
+                textSize = 15f
+                setTextColor(fg)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(18), dp(12), dp(18), dp(12))
+                isClickable = true
+                isFocusable = false
+                foreground = selectableForeground()
+                setOnClickListener { pickSuggestion(suggestion) }
+            }, LinearLayout.LayoutParams(-1, -2))
+        }
+        suggestPanel.addView(View(this).apply { setBackgroundColor(divider) }, LinearLayout.LayoutParams(-1, 1))
+        suggestPanel.visibility = View.VISIBLE
+    }
+
+    private fun pickSuggestion(suggestion: String) {
+        address.setText(suggestion)
+        address.setSelection(suggestion.length)
+        hideSuggestions()
+        openAddress()
+    }
+
+    private fun hideSuggestions() {
+        if (::suggestPanel.isInitialized) suggestPanel.visibility = View.GONE
+        suggestToken++
+        suggestRunnable?.let { suggestHandler.removeCallbacks(it) }
+        suggestRunnable = null
+    }
+
     private fun openAddress() {
         val raw = address.text.toString().trim()
         if (raw.isEmpty()) return
@@ -884,6 +1168,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun navigate(url: String) {
+        hideSuggestions()
         if (!blockerReady) {
             pendingUrl = url
             return
@@ -907,6 +1192,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun showHome() {
+        hideSuggestions()
         val tab = tabs.getOrNull(activeTab) ?: return
         tab.startScript?.remove()
         tab.startScript = null
@@ -1332,6 +1618,16 @@ class BrowserActivity : Activity() {
         body.addView(settingsRow("Downloads", "Saved files and progress") {
             dismissSidebar(overlay, panel)
             showDownloadsPanel()
+        })
+
+        body.addView(sectionLabel("EXTENSIONS"))
+        body.addView(settingsRow(
+            "Userscripts",
+            if (userScripts.isEmpty()) "Add your own page scripts"
+            else "${userScripts.count { it.enabled }} of ${userScripts.size} active"
+        ) {
+            dismissSidebar(overlay, panel)
+            showUserScriptsPanel()
         })
 
         body.addView(sectionLabel("PRIVACY"))
@@ -1803,6 +2099,403 @@ class BrowserActivity : Activity() {
         }
     }
 
+    private fun loadUserScripts(): MutableList<UserScript> {
+        val scripts = mutableListOf<UserScript>()
+        val raw = prefs.getString(KEY_USERSCRIPTS, null) ?: return scripts
+        try {
+            val array = JSONArray(raw)
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val source = item.optString("source")
+                if (source.isBlank()) continue
+                val matches = mutableListOf<String>()
+                item.optJSONArray("matches")?.let { list ->
+                    for (position in 0 until list.length()) {
+                        val pattern = list.optString(position)
+                        if (pattern.isNotBlank()) matches.add(pattern)
+                    }
+                }
+                scripts.add(
+                    UserScript(
+                        id = item.optString("id").ifBlank { "script-$index" },
+                        name = item.optString("name").ifBlank { "Userscript" },
+                        source = source,
+                        matches = matches,
+                        enabled = item.optBoolean("enabled", true)
+                    )
+                )
+            }
+        } catch (_: Throwable) {
+            scripts.clear()
+        }
+        return scripts
+    }
+
+    private fun saveUserScripts(scripts: List<UserScript>) {
+        val array = JSONArray()
+        scripts.forEach { script ->
+            val matches = JSONArray()
+            script.matches.forEach { matches.put(it) }
+            array.put(
+                JSONObject()
+                    .put("id", script.id)
+                    .put("name", script.name)
+                    .put("source", script.source)
+                    .put("matches", matches)
+                    .put("enabled", script.enabled)
+            )
+        }
+        prefs.edit().putString(KEY_USERSCRIPTS, array.toString()).apply()
+        userScripts = scripts.toMutableList()
+    }
+
+    private fun seedUserScripts() {
+        if (prefs.getBoolean(KEY_USERSCRIPTS_SEEDED, false)) return
+        prefs.edit().putBoolean(KEY_USERSCRIPTS_SEEDED, true).apply()
+        if (loadUserScripts().isNotEmpty()) return
+        val script = parseUserScript(BUILT_IN_VIDEO_SCRIPT, "Universal Video Downloader") ?: return
+        saveUserScripts(listOf(script))
+    }
+
+    private fun parseUserScript(code: String, fallbackName: String): UserScript? {
+        if (!code.contains("==UserScript==")) return null
+        val namePattern = Regex("(?m)^\\s*//\\s*@name\\s+(.+?)\\s*$")
+        val matchPattern = Regex("(?m)^\\s*//\\s*@(?:match|include)\\s+(\\S+)\\s*$")
+        val name = namePattern.find(code)?.groupValues?.getOrNull(1)?.trim()
+            ?.takeIf { it.isNotBlank() } ?: fallbackName
+        val matches = matchPattern.findAll(code)
+            .mapNotNull { result -> result.groupValues.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() } }
+            .distinct()
+            .toList()
+        return UserScript(
+            id = name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "-").trim('-') +
+                "-" + System.currentTimeMillis(),
+            name = name,
+            source = code,
+            matches = matches,
+            enabled = true
+        )
+    }
+
+    private fun installUserScript(code: String, fallbackName: String) {
+        val script = parseUserScript(code, fallbackName)
+        if (script == null) {
+            Toast.makeText(this, "That file is not a userscript", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val scripts = loadUserScripts().filterNot { it.name.equals(script.name, ignoreCase = true) }
+            .toMutableList()
+        scripts.add(0, script)
+        saveUserScripts(scripts)
+        Toast.makeText(this, "Installed ${script.name}", Toast.LENGTH_SHORT).show()
+        reloadForUserScripts()
+    }
+
+    private fun reloadForUserScripts() {
+        val tab = tabs.getOrNull(activeTab) ?: return
+        val web = tab.webView ?: return
+        val url = tab.url
+        if (url.isBlank()) {
+            renderActiveTab()
+            return
+        }
+        installPageRules(tab, url)
+        web.reload()
+    }
+
+    private fun isUserScriptActive(script: UserScript, url: String): Boolean {
+        if (!script.enabled) return false
+        if (script.matches.isEmpty()) return true
+        return script.matches.any { pattern ->
+            try {
+                globToRegex(pattern).matches(url)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    private fun globToRegex(pattern: String): Regex {
+        val trimmed = pattern.trim()
+        if (trimmed == "<all_urls>") return Regex("^https?://.*")
+        val separator = trimmed.indexOf("://")
+        val scheme = if (separator > 0) trimmed.substring(0, separator) else "*"
+        val rest = if (separator > 0) trimmed.substring(separator + 3) else trimmed
+        val slash = rest.indexOf('/')
+        val host = if (slash >= 0) rest.substring(0, slash) else rest
+        val path = if (slash >= 0) rest.substring(slash) else "/"
+        val schemePart = if (scheme == "*" || scheme == "http*" || scheme == "https?") "https?" else Regex.escape(scheme)
+        val hostPart = when {
+            host == "*" -> "[^/]+"
+            host.startsWith("*.") -> "([^/]+\\.)?" + Regex.escape(host.removePrefix("*."))
+            else -> Regex.escape(host)
+        }
+        val pathPart = buildString {
+            path.forEach { character ->
+                if (character == '*') append(".*") else append(Regex.escape(character.toString()))
+            }
+        }
+        return Regex("^$schemePart://$hostPart$pathPart$", RegexOption.IGNORE_CASE)
+    }
+
+    private fun userscriptBundle(url: String): String {
+        val active = userScripts.filter { isUserScriptActive(it, url) }
+        if (active.isEmpty()) return ""
+        val builder = StringBuilder(USERSCRIPT_SHIM)
+        active.forEach { script ->
+            val guard = "__uniqScript_" + script.id.replace(Regex("[^A-Za-z0-9]"), "")
+            builder
+                .append("\nif (!window.")
+                .append(guard)
+                .append(") { window.")
+                .append(guard)
+                .append(" = true; try {\n")
+                .append(script.source)
+                .append("\n} catch (e) { if (window.console) console.warn('Uniq userscript failed: ' + e); } }\n")
+        }
+        return builder.toString()
+    }
+
+    private fun confirmUserScriptInstall(url: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Install this userscript?")
+            .setMessage("Uniq reads the script from this link and runs it on the sites it matches.")
+            .setPositiveButton("Install") { _, _ ->
+                Toast.makeText(this, "Fetching userscript…", Toast.LENGTH_SHORT).show()
+                thread(name = "uniq-userscript-install") {
+                    val code = fetchUserScriptSource(url)
+                    runOnUiThread {
+                        if (code == null) {
+                            Toast.makeText(this, "Could not read that userscript", Toast.LENGTH_LONG).show()
+                        } else {
+                            val label = Uri.parse(url).lastPathSegment
+                                ?.removeSuffix(".user.js")
+                                ?.takeIf { it.isNotBlank() } ?: "Userscript"
+                            installUserScript(code, label)
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Download file instead") { _, _ ->
+                enqueueDownload(url, null, null, null)
+            }
+            .show()
+    }
+
+    private fun fetchUserScriptSource(url: String, depth: Int = 0): String? {
+        val body = httpGetText(url) ?: return null
+        if (body.contains("==UserScript==")) return body
+        if (depth > 1) return null
+        val linkPattern = Regex(
+            "href=[\"']([^\"']+?(?:\\.user\\.js|/scripts/\\d+/[^\"']*/code))[\"']",
+            RegexOption.IGNORE_CASE
+        )
+        val href = linkPattern.find(body)?.groupValues?.getOrNull(1) ?: return null
+        val resolved = try {
+            URL(URL(url), href.replace("&amp;", "&")).toString()
+        } catch (_: Throwable) {
+            return null
+        }
+        return fetchUserScriptSource(resolved, depth + 1)
+    }
+
+    private fun httpGetText(url: String): String? {
+        return try {
+            val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15000
+                readTimeout = 15000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", browserUserAgent)
+                setRequestProperty("Accept", "*/*")
+            }
+            try {
+                if (connection.responseCode !in 200..299) {
+                    null
+                } else {
+                    connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                }
+            } finally {
+                try {
+                    connection.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun promptInstallFromUrl() {
+        val input = EditText(this).apply {
+            hint = "https://greasyfork.org/scripts/…"
+            setHintTextColor(muted)
+            setTextColor(fg)
+            textSize = 14f
+            isSingleLine = true
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Install userscript")
+            .setMessage("Paste a Greasy Fork page link or any .user.js link.")
+            .setView(input)
+            .setPositiveButton("Install") { _, _ ->
+                val value = input.text.toString().trim()
+                if (value.isEmpty()) return@setPositiveButton
+                val link = if (value.contains("://")) value else "https://$value"
+                Toast.makeText(this, "Fetching userscript…", Toast.LENGTH_SHORT).show()
+                thread(name = "uniq-userscript-fetch") {
+                    val code = fetchUserScriptSource(link)
+                    runOnUiThread {
+                        if (code == null) {
+                            Toast.makeText(this, "Could not read a userscript from that link", Toast.LENGTH_LONG)
+                                .show()
+                        } else {
+                            installUserScript(code, "Userscript")
+                            activeOverlay?.let { hideOverlay(it) }
+                            showUserScriptsPanel()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun promptPasteScript() {
+        val input = EditText(this).apply {
+            hint = "// ==UserScript=="
+            setHintTextColor(muted)
+            setTextColor(fg)
+            textSize = 13f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 8
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Paste userscript")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val code = input.text.toString()
+                if (code.isBlank()) return@setPositiveButton
+                installUserScript(code, "Userscript")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showUserScriptsPanel() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Userscripts"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "Scripts run automatically on the pages they match. Install one from Greasy Fork or paste your own JavaScript."
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, dp(10))
+        })
+
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        list.addView(settingsRow("Install from URL", "Greasy Fork page or any .user.js link") {
+            hideOverlay(overlay)
+            promptInstallFromUrl()
+        })
+        list.addView(settingsRow("Paste script", "Add userscript code directly") {
+            hideOverlay(overlay)
+            promptPasteScript()
+        })
+        list.addView(sectionLabel("INSTALLED"))
+        if (userScripts.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "No scripts installed yet."
+                textSize = 14f
+                setTextColor(muted)
+                setPadding(dp(4), dp(8), dp(4), 0)
+            })
+        }
+        userScripts.forEach { script ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(10), dp(6), dp(10))
+                background = rounded(surface, dp(14))
+                isClickable = true
+                foreground = selectableForeground()
+                setOnLongClickListener {
+                    AlertDialog.Builder(this@BrowserActivity)
+                        .setTitle("Remove ${script.name}?")
+                        .setPositiveButton("Remove") { _, _ ->
+                            saveUserScripts(userScripts.filterNot { it.id == script.id })
+                            hideOverlay(overlay)
+                            showUserScriptsPanel()
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                    true
+                }
+            }
+            val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            labels.addView(TextView(this).apply {
+                text = script.name
+                textSize = 15f
+                setTextColor(fg)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(-1, -2))
+            labels.addView(TextView(this).apply {
+                text = if (script.matches.isEmpty()) "Runs on every site"
+                else script.matches.joinToString(", ").take(70)
+                textSize = 11f
+                setTextColor(muted)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(3), 0, 0)
+            }, LinearLayout.LayoutParams(-1, -2))
+            row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(Switch(this).apply {
+                isChecked = script.enabled
+                setOnCheckedChangeListener { _, checked ->
+                    saveUserScripts(userScripts.map {
+                        if (it.id == script.id) it.copy(enabled = checked) else it
+                    })
+                    reloadForUserScripts()
+                }
+            })
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        }
+        list.addView(TextView(this).apply {
+            text = "Long press a script to remove it."
+            textSize = 11f
+            setTextColor(muted)
+            setPadding(dp(4), dp(8), 0, dp(8))
+        })
+
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        scroll.addView(list)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        animatePanelIn(panel)
+        showOverlay(overlay)
+    }
+
     private fun loadDownloads(): List<DownloadInfo> {
         val ids = loadDownloadIds()
         if (ids.isEmpty()) return emptyList()
@@ -1947,6 +2640,8 @@ class BrowserActivity : Activity() {
         themeMode = prefs.getInt(KEY_THEME, THEME_SYSTEM)
         blockerEnabled = prefs.getBoolean(KEY_BLOCKING, true)
         shortcuts = loadShortcuts()
+        seedUserScripts()
+        userScripts = loadUserScripts()
     }
 
     private fun saveSession() {
@@ -1994,6 +2689,14 @@ class BrowserActivity : Activity() {
         @JavascriptInterface
         fun setPlaying(playing: Boolean) {
             runOnUiThread { onPlaybackChanged(playing) }
+        }
+    }
+
+    inner class DownloadBridge {
+        @JavascriptInterface
+        fun start(url: String?, name: String?) {
+            if (url.isNullOrBlank()) return
+            runOnUiThread { startDownload(url, null, null, null, name) }
         }
     }
 
@@ -2439,6 +3142,11 @@ class BrowserActivity : Activity() {
             exitFullscreen()
             return
         }
+        if (this::suggestPanel.isInitialized && suggestPanel.visibility == View.VISIBLE) {
+            hideSuggestions()
+            address.clearFocus()
+            return
+        }
         val overlay = activeOverlay
         if (overlay != null) {
             hideOverlay(overlay)
@@ -2476,6 +3184,8 @@ class BrowserActivity : Activity() {
         const val KEY_BLOCKING = "adblock_enabled"
         const val KEY_SHORTCUTS = "shortcuts"
         const val KEY_DOWNLOADS = "download_ids"
+        const val KEY_USERSCRIPTS = "userscripts"
+        const val KEY_USERSCRIPTS_SEEDED = "userscripts_seeded"
         const val HISTORY_LIMIT = 300
         const val THEME_SYSTEM = 0
         const val THEME_LIGHT = 1
