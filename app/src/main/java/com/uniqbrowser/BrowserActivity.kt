@@ -8,7 +8,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.database.Cursor
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -17,6 +24,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.text.InputType
 import android.text.TextUtils
+import android.util.LruCache
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -49,6 +57,8 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 import kotlin.concurrent.thread
 
@@ -95,10 +105,22 @@ class BrowserActivity : Activity() {
         var webView: WebView? = null,
         var startScript: ScriptHandler? = null,
         var documentStartReady: Boolean = false,
+        var icon: Bitmap? = null,
         val incognito: Boolean = false
     )
 
     private data class HistoryEntry(val title: String, val url: String, val time: Long)
+
+    private data class Shortcut(val label: String, val url: String)
+
+    private data class DownloadInfo(
+        val id: Long,
+        val title: String,
+        val status: Int,
+        val progress: Int,
+        val mimeType: String?,
+        val localUri: Uri?
+    )
 
     private val tabs = mutableListOf<BrowserTab>()
     private var activeTab = 0
@@ -126,6 +148,10 @@ class BrowserActivity : Activity() {
     private var pullDistance = 0f
 
     private var pendingDownload: Array<String?>? = null
+    private var shortcuts = mutableListOf<Shortcut>()
+    private val faviconCache = LruCache<String, Bitmap>(64)
+    private var fullscreenHolder: FrameLayout? = null
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         loadPreferences()
@@ -361,19 +387,7 @@ class BrowserActivity : Activity() {
             setPadding(dp(24), dp(40), dp(24), dp(28))
             setBackgroundColor(bg)
         }
-        column.addView(ImageView(this).apply {
-            setImageResource(R.mipmap.ic_launcher)
-            contentDescription = "Uniq"
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }, LinearLayout.LayoutParams(dp(58), dp(58)).apply { bottomMargin = dp(14) })
-        column.addView(TextView(this).apply {
-            text = "Uniq"
-            textSize = 40f
-            setTextColor(fg)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            letterSpacing = 0.01f
-            setPadding(0, 0, 0, dp(26))
-        })
+        column.addView(buildWordmark(), LinearLayout.LayoutParams(-1, -2))
 
         if (!blockerReady) {
             val card = LinearLayout(this).apply {
@@ -406,65 +420,30 @@ class BrowserActivity : Activity() {
                 })
             }
             column.addView(card, LinearLayout.LayoutParams(-1, -2))
-            scroll.addView(column)
-            return scroll
         }
 
-        column.addView(TextView(this).apply {
-            text = "Search or type URL"
-            textSize = 15f
-            setTextColor(muted)
+        val shortcutsHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), 0, dp(20), 0)
-            background = rounded(surface, dp(26))
-            setOnClickListener { address.requestFocus(); showKeyboard() }
-        }, LinearLayout.LayoutParams(-1, dp(52)))
-
-        column.addView(TextView(this).apply {
+            setPadding(dp(4), dp(22), dp(4), dp(14))
+        }
+        shortcutsHeader.addView(TextView(this).apply {
             text = "SHORTCUTS"
             textSize = 11f
             setTextColor(muted)
             letterSpacing = 0.08f
-            setPadding(dp(4), dp(28), 0, dp(14))
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        shortcutsHeader.addView(TextView(this).apply {
+            text = "Hold to edit"
+            textSize = 11f
+            setTextColor(muted)
         })
+        column.addView(shortcutsHeader, LinearLayout.LayoutParams(-1, -2))
+        column.addView(buildShortcutGrid(), LinearLayout.LayoutParams(-1, -2))
 
-        val shortcuts = listOf(
-            "Google" to "https://www.google.com",
-            "YouTube" to "https://www.youtube.com",
-            "Wikipedia" to "https://www.wikipedia.org",
-            "GitHub" to "https://github.com"
-        )
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.TOP
-        }
-        shortcuts.forEach { (label, url) ->
-            val tile = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                isClickable = true
-                setOnClickListener { navigate(url) }
-            }
-            tile.addView(TextView(this).apply {
-                text = label.take(1).uppercase(Locale.ROOT)
-                textSize = 20f
-                setTextColor(accent)
-                gravity = Gravity.CENTER
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                background = circle(surface)
-            }, LinearLayout.LayoutParams(dp(56), dp(56)))
-            tile.addView(TextView(this).apply {
-                text = label
-                textSize = 12f
-                setTextColor(fg)
-                gravity = Gravity.CENTER
-                setSingleLine(true)
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, dp(8), 0, 0)
-            }, LinearLayout.LayoutParams(-1, -2))
-            row.addView(tile, LinearLayout.LayoutParams(0, -2, 1f))
-        }
-        column.addView(row, LinearLayout.LayoutParams(-1, -2))
+        column.addView(buildHomeDownloadsCard(), LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(18)
+        })
 
         scroll.addView(column)
         return scroll
@@ -571,6 +550,18 @@ class BrowserActivity : Activity() {
                 override fun onReceivedTitle(view: WebView?, pageTitle: String?) {
                     if (!pageTitle.isNullOrBlank()) tab.title = pageTitle
                 }
+
+                override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+                    if (icon != null) tab.icon = icon
+                }
+
+                override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback?) {
+                    enterFullscreen(view, callback)
+                }
+
+                override fun onHideCustomView() {
+                    cleanupFullscreen()
+                }
             }
             setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
                 startDownload(url, userAgent, contentDisposition, mimeType)
@@ -608,7 +599,8 @@ class BrowserActivity : Activity() {
                 CookieManager.getInstance().getCookie(url)?.let { addRequestHeader("Cookie", it) }
             }
             val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            manager.enqueue(request)
+            val id = manager.enqueue(request)
+            rememberDownloadId(id)
             Toast.makeText(this, "Download started", Toast.LENGTH_SHORT).show()
         } catch (_: Throwable) {
             Toast.makeText(this, "Could not start the download", Toast.LENGTH_SHORT).show()
@@ -852,6 +844,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun setToolbarHidden(hidden: Boolean) {
+        if (fullscreenHolder != null) return
         if (toolbarHidden == hidden || topBarHeight == 0) return
         val page = pageArea.getChildAt(0) ?: return
         toolbarHidden = hidden
@@ -972,6 +965,12 @@ class BrowserActivity : Activity() {
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(0, dp(3), 0, 0)
             }, LinearLayout.LayoutParams(-1, -2))
+            tab.icon?.let { icon ->
+                card.addView(ImageView(this).apply {
+                    setImageBitmap(icon)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) })
+            }
             card.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
             card.addView(glyphButton("\u2715") {
                 closeTab(index)
@@ -1147,6 +1146,11 @@ class BrowserActivity : Activity() {
             dismissSidebar(overlay, panel)
             addTab(incognito = true)
         })
+        body.addView(settingsRow("Add shortcut", "Pin a site to your home screen") {
+            dismissSidebar(overlay, panel)
+            showHome()
+            showShortcutEditor(null)
+        })
         val history = loadHistory()
         body.addView(settingsRow(
             "History",
@@ -1156,9 +1160,9 @@ class BrowserActivity : Activity() {
             dismissSidebar(overlay, panel)
             showHistoryPanel()
         })
-        body.addView(settingsRow("Downloads", "Open saved files") {
+        body.addView(settingsRow("Downloads", "Saved files and progress") {
             dismissSidebar(overlay, panel)
-            openDownloads()
+            showDownloadsPanel()
         })
 
         body.addView(sectionLabel("PRIVACY"))
@@ -1353,12 +1357,292 @@ class BrowserActivity : Activity() {
         ).toString()
     }
 
-    private fun openDownloads() {
+    private fun openSystemDownloads() {
         try {
             startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
         } catch (_: Throwable) {
             Toast.makeText(this, "No download manager available", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private fun buildHomeDownloadsCard(): View {
+        val entries = loadDownloads()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = rounded(surface, dp(16))
+            isClickable = true
+            setOnClickListener { showDownloadsPanel() }
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Downloads"
+            textSize = 15f
+            setTextColor(fg)
+            typeface = Typeface.DEFAULT_BOLD
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(TextView(this).apply {
+            text = if (entries.isEmpty()) "Open"
+            else "${entries.size} file${if (entries.size == 1) "" else "s"}"
+            textSize = 12f
+            setTextColor(accent)
+        })
+        card.addView(header, LinearLayout.LayoutParams(-1, -2))
+        if (entries.isEmpty()) {
+            card.addView(TextView(this).apply {
+                text = "Files you download in Uniq show up here."
+                textSize = 12f
+                setTextColor(muted)
+                setPadding(0, dp(6), 0, 0)
+            })
+        } else {
+            entries.take(2).forEach { entry ->
+                card.addView(TextView(this).apply {
+                    text = entry.title
+                    textSize = 13f
+                    setTextColor(fg)
+                    setSingleLine(true)
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(8), 0, 0)
+                })
+                card.addView(TextView(this).apply {
+                    text = downloadStatusText(entry)
+                    textSize = 11f
+                    setTextColor(muted)
+                })
+            }
+        }
+        return card
+    }
+
+    private fun showDownloadsPanel() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(10))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Downloads"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "Files are saved to your Downloads folder"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, dp(10))
+        })
+
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        scroll.addView(list)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        panel.addView(TextView(this).apply {
+            text = "Open system Downloads"
+            textSize = 13f
+            setTextColor(accent)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(4), dp(8), 0, dp(6))
+            isClickable = true
+            setOnClickListener { openSystemDownloads() }
+        })
+
+        populateDownloads(overlay, list)
+        scheduleDownloadsRefresh(overlay, list)
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        showOverlay(overlay)
+    }
+
+    private fun populateDownloads(overlay: View, list: LinearLayout) {
+        if (activeOverlay !== overlay) return
+        list.removeAllViews()
+        val entries = loadDownloads()
+        if (entries.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "Nothing downloaded yet. Files you save from a website appear here with their progress."
+                textSize = 14f
+                setTextColor(muted)
+                setPadding(dp(4), dp(10), dp(4), 0)
+            })
+            return
+        }
+        entries.forEach { entry ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = rounded(surface, dp(14))
+                isClickable = true
+                setOnClickListener { openDownloaded(entry) }
+                setOnLongClickListener { confirmDeleteDownload(entry); true }
+            }
+            val top = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            top.addView(TextView(this).apply {
+                text = entry.title
+                textSize = 14f
+                setTextColor(fg)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            top.addView(TextView(this).apply {
+                text = "\u2715"
+                textSize = 16f
+                setTextColor(muted)
+                gravity = Gravity.CENTER
+                isClickable = true
+                setOnClickListener { confirmDeleteDownload(entry) }
+            }, LinearLayout.LayoutParams(dp(32), dp(32)))
+            row.addView(top, LinearLayout.LayoutParams(-1, -2))
+            row.addView(TextView(this).apply {
+                text = downloadStatusText(entry)
+                textSize = 12f
+                setTextColor(muted)
+                setPadding(0, dp(3), 0, 0)
+            })
+            if (entry.status == DownloadManager.STATUS_RUNNING ||
+                entry.status == DownloadManager.STATUS_PAUSED ||
+                entry.status == DownloadManager.STATUS_PENDING
+            ) {
+                row.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    max = 100
+                    progress = entry.progress
+                    progressTintList = android.content.res.ColorStateList.valueOf(accent)
+                    progressBackgroundTintList = android.content.res.ColorStateList.valueOf(raised)
+                }, LinearLayout.LayoutParams(-1, dp(4)).apply { topMargin = dp(8) })
+            }
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        }
+    }
+
+    private fun scheduleDownloadsRefresh(overlay: View, list: LinearLayout) {
+        list.postDelayed(object : Runnable {
+            override fun run() {
+                if (!list.isAttachedToWindow || activeOverlay !== overlay) return
+                populateDownloads(overlay, list)
+                list.postDelayed(this, 1000)
+            }
+        }, 1000)
+    }
+
+    private fun confirmDeleteDownload(entry: DownloadInfo) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete download?")
+            .setMessage("${entry.title}\n\nThe downloaded file is removed from your device.")
+            .setPositiveButton("Delete") { _, _ ->
+                try {
+                    (getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager)?.remove(entry.id)
+                } catch (_: Throwable) {
+                }
+                forgetDownload(entry.id)
+                Toast.makeText(this, "Download removed", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openDownloaded(entry: DownloadInfo) {
+        if (entry.status == DownloadManager.STATUS_SUCCESSFUL && entry.localUri != null) {
+            try {
+                startActivity(
+                    Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(entry.localUri, entry.mimeType?.takeIf { it.isNotBlank() } ?: "*/*")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                )
+                return
+            } catch (_: Throwable) {
+            }
+        }
+        val message = when (entry.status) {
+            DownloadManager.STATUS_SUCCESSFUL -> "No app can open this file"
+            DownloadManager.STATUS_FAILED -> "This download failed"
+            else -> "Still downloading"
+        }
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun loadDownloads(): List<DownloadInfo> {
+        val ids = loadDownloadIds()
+        if (ids.isEmpty()) return emptyList()
+        val manager = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return emptyList()
+        val cursor: Cursor = try {
+            manager.query(DownloadManager.Query().setFilterById(*ids.toLongArray()))
+        } catch (_: Throwable) {
+            return emptyList()
+        }
+        val entries = mutableListOf<DownloadInfo>()
+        try {
+            while (cursor.moveToNext()) {
+                try {
+                    val id = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_ID))
+                    val title = cursor.getString(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE))
+                    val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                    val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+                    val soFar = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+                    val mime = cursor.getString(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_MEDIA_TYPE))
+                    val progress = if (total > 0L) ((soFar * 100L) / total).toInt().coerceIn(0, 100) else 0
+                    val localUri = if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                        manager.getUriForDownloadedFile(id)
+                    } else null
+                    entries.add(
+                        DownloadInfo(
+                            id = id,
+                            title = title?.takeIf { it.isNotBlank() } ?: "File",
+                            status = status,
+                            progress = progress,
+                            mimeType = mime,
+                            localUri = localUri
+                        )
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+        } finally {
+            cursor.close()
+        }
+        return entries.sortedByDescending { it.id }
+    }
+
+    private fun downloadStatusText(entry: DownloadInfo): String = when (entry.status) {
+        DownloadManager.STATUS_RUNNING -> "Downloading ${entry.progress}%"
+        DownloadManager.STATUS_PAUSED -> "Paused"
+        DownloadManager.STATUS_PENDING -> "Waiting to start"
+        DownloadManager.STATUS_SUCCESSFUL -> "Tap to open"
+        DownloadManager.STATUS_FAILED -> "Failed"
+        else -> "Unknown"
+    }
+
+    private fun loadDownloadIds(): List<Long> =
+        (prefs.getString(KEY_DOWNLOADS, null) ?: "")
+            .split(',')
+            .mapNotNull { it.trim().toLongOrNull() }
+
+    private fun saveDownloadIds(ids: List<Long>) {
+        prefs.edit().putString(KEY_DOWNLOADS, ids.joinToString(",")).apply()
+    }
+
+    private fun rememberDownloadId(id: Long) {
+        val ids = loadDownloadIds().toMutableList()
+        if (id !in ids) ids.add(0, id)
+        saveDownloadIds(ids.take(50))
+    }
+
+    private fun forgetDownload(id: Long) {
+        saveDownloadIds(loadDownloadIds().filter { it != id })
     }
 
     private fun sectionLabel(text: String): TextView = TextView(this).apply {
@@ -1433,6 +1717,7 @@ class BrowserActivity : Activity() {
         searchEngine = engines.firstOrNull { it.name == prefs.getString(KEY_ENGINE, null) } ?: engines.first()
         themeMode = prefs.getInt(KEY_THEME, THEME_SYSTEM)
         blockerEnabled = prefs.getBoolean(KEY_BLOCKING, true)
+        shortcuts = loadShortcuts()
     }
 
     private fun saveSession() {
@@ -1474,6 +1759,343 @@ class BrowserActivity : Activity() {
     override fun onPause() {
         saveSession()
         super.onPause()
+    }
+
+    private fun buildWordmark(): View {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(4), 0, dp(28))
+        }
+        val word = TextView(this).apply {
+            text = "Uniq"
+            textSize = 58f
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("serif", Typeface.BOLD)
+            includeFontPadding = false
+            letterSpacing = 0.02f
+        }
+        word.post {
+            val width = word.paint.measureText(word.text.toString())
+            if (width > 0f) {
+                word.paint.shader = LinearGradient(
+                    0f, 0f, width, word.paint.textSize,
+                    intArrayOf(
+                        Color.rgb(66, 133, 244),
+                        Color.rgb(155, 114, 203),
+                        Color.rgb(217, 101, 112),
+                        Color.rgb(244, 180, 0)
+                    ),
+                    null,
+                    Shader.TileMode.CLAMP
+                )
+                word.invalidate()
+            }
+        }
+        header.addView(word, LinearLayout.LayoutParams(-2, -2))
+        header.addView(TextView(this).apply {
+            text = "Fast, private, ad-free browsing"
+            textSize = 13f
+            setTextColor(muted)
+            letterSpacing = 0.02f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, 0)
+        })
+        return header
+    }
+
+    private fun buildShortcutGrid(): View {
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val slots = mutableListOf<Shortcut?>()
+        slots.addAll(shortcuts)
+        slots.add(null)
+        var index = 0
+        while (index < slots.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
+                setPadding(0, 0, 0, dp(16))
+            }
+            for (cell in 0 until 4) {
+                if (index < slots.size) {
+                    val shortcut = slots[index++]
+                    row.addView(
+                        buildShortcutTile(shortcut),
+                        LinearLayout.LayoutParams(0, -2, 1f)
+                    )
+                } else {
+                    row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+                }
+            }
+            grid.addView(row, LinearLayout.LayoutParams(-1, -2))
+        }
+        return grid
+    }
+
+    private fun buildShortcutTile(shortcut: Shortcut?): View {
+        val tile = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            isClickable = true
+            isFocusable = true
+        }
+        val frame = FrameLayout(this).apply {
+            background = circle(surface)
+            clipToOutline = true
+        }
+        val icon = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        if (shortcut == null) {
+            icon.setImageResource(R.drawable.ic_add)
+            icon.setColorFilter(accent)
+            icon.scaleType = ImageView.ScaleType.FIT_CENTER
+            icon.setPadding(dp(16), dp(16), dp(16), dp(16))
+            tile.contentDescription = "Add shortcut"
+            tile.setOnClickListener { showShortcutEditor(null) }
+        } else {
+            tile.setOnClickListener { navigate(shortcut.url) }
+            tile.setOnLongClickListener {
+                showShortcutOptions(shortcut)
+                true
+            }
+            tile.contentDescription = shortcut.label
+            val cached = faviconCache.get(shortcut.url)
+            if (cached != null) icon.setImageBitmap(cached) else loadShortcutIcon(shortcut, icon)
+        }
+        frame.addView(icon, FrameLayout.LayoutParams(-1, -1))
+        tile.addView(frame, LinearLayout.LayoutParams(dp(52), dp(52)))
+        if (shortcut != null) {
+            tile.addView(TextView(this).apply {
+                text = shortcut.label
+                textSize = 12f
+                setTextColor(fg)
+                gravity = Gravity.CENTER
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(8), 0, 0)
+            }, LinearLayout.LayoutParams(-1, -2))
+        }
+        return tile
+    }
+
+    private fun loadShortcuts(): MutableList<Shortcut> {
+        val defaults = mutableListOf(
+            Shortcut("Google", "https://www.google.com"),
+            Shortcut("YouTube", "https://www.youtube.com"),
+            Shortcut("Wikipedia", "https://www.wikipedia.org"),
+            Shortcut("GitHub", "https://github.com")
+        )
+        val raw = prefs.getString(KEY_SHORTCUTS, null) ?: return defaults
+        val loaded = mutableListOf<Shortcut>()
+        try {
+            val array = JSONArray(raw)
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val url = item.optString("url")
+                if (url.isBlank()) continue
+                val label = item.optString("label").ifBlank { Uri.parse(url).host ?: url }
+                loaded.add(Shortcut(label, url))
+            }
+        } catch (_: Throwable) {
+            return defaults
+        }
+        return loaded
+    }
+
+    private fun saveShortcuts() {
+        val array = JSONArray()
+        shortcuts.forEach { shortcut ->
+            array.put(JSONObject().put("label", shortcut.label).put("url", shortcut.url))
+        }
+        prefs.edit().putString(KEY_SHORTCUTS, array.toString()).apply()
+    }
+
+    private fun showShortcutEditor(existing: Shortcut?) {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(6), dp(20), 0)
+        }
+        val nameInput = EditText(this).apply {
+            hint = "Name"
+            setHintTextColor(muted)
+            setTextColor(fg)
+            setSingleLine(true)
+            setText(existing?.label.orEmpty())
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+        }
+        val urlInput = EditText(this).apply {
+            hint = "Website, for example reddit.com"
+            setHintTextColor(muted)
+            setTextColor(fg)
+            setSingleLine(true)
+            setText(existing?.url.orEmpty())
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        column.addView(nameInput, LinearLayout.LayoutParams(-1, -2))
+        column.addView(urlInput, LinearLayout.LayoutParams(-1, -2))
+        AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "Add shortcut" else "Edit shortcut")
+            .setView(column)
+            .setPositiveButton(if (existing == null) "Add" else "Save") { _, _ ->
+                val url = normalizeShortcutUrl(urlInput.text.toString())
+                if (url == null) {
+                    Toast.makeText(this, "Type a website address, for example reddit.com", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val label = nameInput.text.toString().trim().ifBlank { Uri.parse(url).host ?: url }
+                if (existing == null) {
+                    if (shortcuts.none { it.url == url }) shortcuts.add(Shortcut(label, url))
+                } else {
+                    val index = shortcuts.indexOfFirst { it.url == existing.url }
+                    if (index >= 0) shortcuts[index] = Shortcut(label, url)
+                }
+                saveShortcuts()
+                rebuildHome()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showShortcutOptions(shortcut: Shortcut) {
+        AlertDialog.Builder(this)
+            .setTitle(shortcut.label)
+            .setItems(arrayOf("Edit", "Remove")) { _, which ->
+                if (which == 0) {
+                    showShortcutEditor(shortcut)
+                } else {
+                    shortcuts.removeAll { it.url == shortcut.url }
+                    saveShortcuts()
+                    rebuildHome()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun normalizeShortcutUrl(raw: String): String? {
+        val value = raw.trim()
+        if (value.isEmpty()) return null
+        if (value.startsWith("http://", true) || value.startsWith("https://", true)) return value
+        if (value.contains(' ') || !value.contains('.')) return null
+        return "https://$value"
+    }
+
+    private fun rebuildHome() {
+        val tab = tabs.getOrNull(activeTab) ?: return
+        if (tab.url.isBlank()) renderActiveTab()
+    }
+
+    private fun loadShortcutIcon(shortcut: Shortcut, target: ImageView) {
+        val host = try { Uri.parse(shortcut.url).host } catch (_: Throwable) { null } ?: return
+        thread(name = "uniq-favicon") {
+            val bitmap = fetchFavicon(host) ?: return@thread
+            faviconCache.put(shortcut.url, bitmap)
+            runOnUiThread {
+                if (target.isAttachedToWindow) target.setImageBitmap(bitmap)
+            }
+        }
+    }
+
+    private fun fetchFavicon(host: String): Bitmap? {
+        val candidates = listOf(
+            "https://www.google.com/s2/favicons?domain=$host&sz=128",
+            "https://icons.duckduckgo.com/ip3/$host.ico",
+            "https://$host/favicon.ico"
+        )
+        for (candidate in candidates) {
+            try {
+                val connection = (URL(candidate).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 4000
+                    readTimeout = 4000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) Uniq")
+                }
+                val raw = try {
+                    connection.inputStream.use { it.readBytes() }
+                } finally {
+                    connection.disconnect()
+                }
+                val bitmap = BitmapFactory.decodeByteArray(raw, 0, raw.size)
+                if (bitmap != null && bitmap.width > 1 && bitmap.height > 1) return circularBitmap(bitmap)
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    private fun circularBitmap(source: Bitmap): Bitmap {
+        val size = minOf(source.width, source.height).coerceAtLeast(1)
+        val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.shader = android.graphics.BitmapShader(source, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
+        return output
+    }
+
+    private fun enterFullscreen(view: View, callback: WebChromeClient.CustomViewCallback?) {
+        if (fullscreenHolder != null) {
+            callback?.onCustomViewHidden()
+            return
+        }
+        fullscreenCallback = callback
+        toolbarAnimator?.cancel()
+        toolbarAnimating = false
+        toolbarHidden = false
+        hideAccum = 0
+        hideRefreshIndicator()
+        topBar.visibility = View.GONE
+        topBar.translationY = 0f
+        pageArea.setPadding(0, 0, 0, 0)
+        pageArea.getChildAt(0)?.translationY = 0f
+        val holder = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            keepScreenOn = true
+        }
+        holder.addView(view, FrameLayout.LayoutParams(-1, -1))
+        root.addView(holder, FrameLayout.LayoutParams(-1, -1))
+        fullscreenHolder = holder
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.decorView.systemUiVisibility = (
+            View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            )
+    }
+
+    private fun exitFullscreen() {
+        if (fullscreenHolder == null) return
+        val callback = fullscreenCallback
+        fullscreenCallback = null
+        cleanupFullscreen()
+        try {
+            callback?.onCustomViewHidden()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun cleanupFullscreen() {
+        val holder = fullscreenHolder ?: return
+        fullscreenHolder = null
+        fullscreenCallback = null
+        try {
+            root.removeView(holder)
+        } catch (_: Throwable) {
+        }
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (::topBar.isInitialized) {
+            topBar.visibility = View.VISIBLE
+            topBar.translationY = 0f
+            toolbarHidden = false
+            hideAccum = 0
+            if (topBarHeight > 0) pageArea.setPadding(0, topBarHeight, 0, 0)
+            pageArea.getChildAt(0)?.translationY = 0f
+        }
+        applySystemBars()
     }
 
     private fun iconButton(icon: Int, action: () -> Unit): FrameLayout {
@@ -1527,6 +2149,10 @@ class BrowserActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        if (fullscreenHolder != null) {
+            exitFullscreen()
+            return
+        }
         val overlay = activeOverlay
         if (overlay != null) {
             hideOverlay(overlay)
@@ -1557,6 +2183,8 @@ class BrowserActivity : Activity() {
         const val KEY_HISTORY = "history"
         const val KEY_THEME = "theme_mode"
         const val KEY_BLOCKING = "adblock_enabled"
+        const val KEY_SHORTCUTS = "shortcuts"
+        const val KEY_DOWNLOADS = "download_ids"
         const val HISTORY_LIMIT = 300
         const val THEME_SYSTEM = 0
         const val THEME_LIGHT = 1
