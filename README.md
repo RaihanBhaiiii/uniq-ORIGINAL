@@ -9,11 +9,11 @@ A lightweight native Kotlin Android browser using the Android System WebView and
 - Brave `adblock-rust` 0.13.6, compiled as JNI libraries for `arm64-v8a` and `armeabi-v7a`.
 - Brave-maintained network filters and Brave resource data bundled for first-run use. No uBlock Origin engine or filter-list snapshots are included.
 - WebView request interception backed by the Rust engine, per-tab blocked-request counts, domain-specific cosmetic CSS, and scriptlet injection. Document-start injection is used when the installed Android System WebView supports it, with a post-load fallback otherwise.
-- GitHub Actions builds and signs a minified release APK with a fresh temporary key. Manually dispatching the workflow publishes it as a private GitHub Release asset.
+- GitHub Actions builds and signs a minified release APK with a fresh temporary key, then uploads it directly to Catbox on main-branch pushes and manual runs. Pull-request runs do not upload files.
 
 ## Build and test
 
-The GitHub Actions workflow runs the Rust blocker smoke test, builds the native Android libraries, assembles the release APK, and signs and verifies it with a newly generated temporary key. Push and pull-request runs validate the build; manually dispatching the workflow also publishes the APK as a private GitHub Release asset. The smoke test loads the same bundled Brave filter snapshot used by the app and checks that a known `doubleclick.net` ad request on a matching publisher page is blocked.
+The GitHub Actions workflow runs the Rust blocker smoke test, builds the native Android libraries, assembles the release APK, signs and verifies it with a newly generated temporary key, and uploads it anonymously to Catbox on main-branch pushes and manual runs. The resulting URL is written to the Actions run summary. Catbox links are public to anyone who has the URL. Pull-request runs build and test without uploading. The smoke test loads the same bundled Brave filter snapshot used by the app and checks that a known `doubleclick.net` ad request on a matching publisher page is blocked.
 
 For a local Android build, use JDK 17, Android SDK platform 35, NDK 27.2.12479018, Rust stable, and `cargo-ndk`:
 

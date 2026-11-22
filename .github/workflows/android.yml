@@ -12,8 +12,6 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -77,16 +75,19 @@ jobs:
             app/build/outputs/apk/release/app-release.apk
           rm -f "$signing_key"
 
-      - name: Publish APK as a private GitHub Release asset
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Upload signed APK to Catbox
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: |
-          tag="apk-build-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" \
-            app/build/outputs/apk/release/app-release.apk \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Uniq Browser APK build ${GITHUB_RUN_NUMBER}" \
-            --notes "Signed with a temporary per-run key. Uninstall before installing a build signed with a different key." \
-            --prerelease \
-            --target "$GITHUB_SHA"
+          set -euo pipefail
+          apk="app/build/outputs/apk/release/app-release.apk"
+          response="$(curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors --retry-delay 5 --max-time 180 \
+            -F 'reqtype=fileupload' \
+            -F "fileToUpload=@${apk};type=application/vnd.android.package-archive" \
+            https://catbox.moe/user/api.php)"
+          if [[ "$response" != https://files.catbox.moe/* ]]; then
+            echo "Catbox upload failed: $response" >&2
+            exit 1
+          fi
+          echo "### Signed APK uploaded to Catbox" >> "$GITHUB_STEP_SUMMARY"
+          echo "$response" >> "$GITHUB_STEP_SUMMARY"
+          echo "Catbox download URL: $response"
