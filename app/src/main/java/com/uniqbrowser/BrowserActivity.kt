@@ -101,7 +101,7 @@ class BrowserActivity : Activity() {
             setHintTextColor(muted)
             setTextColor(fg)
             textSize = 15f
-            singleLine = true
+            setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO
             setPadding(dp(16), 0, dp(12), 0)
@@ -154,12 +154,12 @@ class BrowserActivity : Activity() {
             setPadding(dp(6), dp(6), dp(6), dp(8))
             setBackgroundColor(bg)
         }
-        bottom.addView(textButton("‹", text) { goBack() }, weightedButton())
-        bottom.addView(textButton("›", text) { goForward() }, weightedButton())
-        bottom.addView(textButton("Home", text) { showHome() }, weightedButton())
-        tabsButton = textButton("Tabs 1", text) { showTabs() }
+        bottom.addView(textButton("‹", fg) { goBack() }, weightedButton())
+        bottom.addView(textButton("›", fg) { goForward() }, weightedButton())
+        bottom.addView(textButton("Home", fg) { showHome() }, weightedButton())
+        tabsButton = textButton("Tabs 1", fg) { showTabs() }
         bottom.addView(tabsButton, weightedButton())
-        bottom.addView(textButton("Menu", text) { showMenu() }, weightedButton())
+        bottom.addView(textButton("Menu", fg) { showMenu() }, weightedButton())
         root.addView(bottom)
 
         setContentView(root)
@@ -370,8 +370,8 @@ class BrowserActivity : Activity() {
                         tab.title = Uri.parse(url).host ?: url
                         if (tabs.getOrNull(activeTab) === tab) {
                             address.setText(url)
-                            progress.visibility = View.VISIBLE
-                            progress.progress = 8
+                            this@BrowserActivity.progress.visibility = View.VISIBLE
+                            this@BrowserActivity.progress.progress = 8
                             refreshStatus()
                         }
                     }
@@ -379,7 +379,7 @@ class BrowserActivity : Activity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    progress.visibility = View.GONE
+                    this@BrowserActivity.progress.visibility = View.GONE
                     if (url != null && !tab.documentStartReady && blockerReady) injectPageRules(view, url)
                     refreshStatus()
                 }
@@ -387,8 +387,8 @@ class BrowserActivity : Activity() {
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     if (tabs.getOrNull(activeTab) === tab) {
-                        progress.progress = newProgress
-                        progress.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
+                        this@BrowserActivity.progress.progress = newProgress
+                        this@BrowserActivity.progress.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
                     }
                 }
 
