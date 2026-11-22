@@ -77,7 +77,7 @@ jobs:
             app/build/outputs/apk/release/app-release.apk
           rm -f "$signing_key"
 
-      - name: Publish signed APK as a private GitHub Release asset
+      - name: Publish the signed APK as a GitHub Release asset
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -85,16 +85,19 @@ jobs:
           set -euo pipefail
           apk="app/build/outputs/apk/release/app-release.apk"
           test -s "$apk"
-          tag="apk-build-${GITHUB_RUN_NUMBER}"
+          tag="latest-apk"
           asset="$RUNNER_TEMP/uniq-browser.apk"
           cp "$apk" "$asset"
+          # One fixed tag keeps a single download URL that always serves the newest build.
+          gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
           gh release create "$tag" "$asset" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Uniq Browser APK build ${GITHUB_RUN_NUMBER}" \
-            --notes "Signed with a temporary per-run key. Uninstall before installing a build signed with a different key." \
+            --title "Uniq Browser — latest APK" \
+            --notes "Build ${GITHUB_RUN_NUMBER} from ${GITHUB_SHA:0:7}. Signed with a temporary per-run key: uninstall an existing install before updating." \
             --prerelease \
             --target "$GITHUB_SHA"
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/uniq-browser.apk"
+          echo "APK_URL=$url" >> "$GITHUB_ENV"
           echo "### Signed APK download" >> "$GITHUB_STEP_SUMMARY"
           echo "$url" >> "$GITHUB_STEP_SUMMARY"
           echo "Download URL: $url"
@@ -107,10 +110,9 @@ jobs:
           test -s "$apk"
           mkdir -p public
           cp site/index.html public/index.html
-          cp "$apk" public/uniq-browser.apk
           cp app/src/main/res/mipmap-xxxhdpi/ic_launcher.png public/icon.png
           cat > public/build.json <<EOF
-          {"run": ${GITHUB_RUN_NUMBER}, "sha": "${GITHUB_SHA:0:7}", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "size": $(stat -c%s "$apk")}
+          {"run": ${GITHUB_RUN_NUMBER}, "sha": "${GITHUB_SHA:0:7}", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "size": $(stat -c%s "$apk"), "url": "${APK_URL}"}
           EOF
           cat public/build.json
 
