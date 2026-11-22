@@ -4,8 +4,10 @@ import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.Cursor
@@ -20,6 +22,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import android.os.Bundle
 import android.os.Environment
 import android.text.InputType
@@ -35,6 +38,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -138,6 +142,7 @@ class BrowserActivity : Activity() {
     private lateinit var progress: ProgressBar
     private var topBarHeight = 0
     private var toolbarHidden = false
+    private var pageImmersive = false
     private var toolbarAnimator: ValueAnimator? = null
     private var toolbarAnimating = false
     private var hideAccum = 0
@@ -145,6 +150,7 @@ class BrowserActivity : Activity() {
 
     private var refreshIndicator: View? = null
     private var pullTracking = false
+    private var pullRevealOnly = false
     private var pullStartY = 0f
     private var pullDistance = 0f
 
@@ -473,6 +479,7 @@ class BrowserActivity : Activity() {
             if (tab.incognito) settings.cacheMode = WebSettings.LOAD_NO_CACHE
             if (Build.VERSION.SDK_INT >= 26) settings.safeBrowsingEnabled = true
             addJavascriptInterface(PlaybackBridge(), "UniqPlayback")
+            addJavascriptInterface(ChromeBridge(), "UniqChrome")
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
             attachScrollHide(this)
             setOnTouchListener { view, event ->
@@ -526,6 +533,7 @@ class BrowserActivity : Activity() {
                         tab.title = Uri.parse(url).host ?: url
                         if (tabs.getOrNull(activeTab) === tab) {
                             address.setText(url)
+                            pageImmersive = false
                             showToolbar()
                             this@BrowserActivity.progress.visibility = View.VISIBLE
                             this@BrowserActivity.progress.progress = 8
@@ -630,10 +638,15 @@ class BrowserActivity : Activity() {
                 pullTracking = !view.canScrollVertically(-1)
                 pullStartY = event.y
                 pullDistance = 0f
+                pullRevealOnly = toolbarHidden
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!pullTracking) return
                 pullDistance = (event.y - pullStartY).coerceAtLeast(0f)
+                if (pullRevealOnly && pullDistance > dp(24)) {
+                    pageImmersive = false
+                    showToolbar()
+                }
                 if (pullDistance > dp(6)) {
                     if (indicator.visibility != View.VISIBLE) indicator.visibility = View.VISIBLE
                     val base = if (toolbarHidden) 0f else topBarHeight.toFloat()
@@ -642,7 +655,7 @@ class BrowserActivity : Activity() {
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val shouldReload = pullTracking && pullDistance > dp(110)
+                val shouldReload = pullTracking && pullDistance > dp(110) && !pullRevealOnly
                 pullTracking = false
                 pullDistance = 0f
                 if (shouldReload) {
@@ -730,8 +743,49 @@ class BrowserActivity : Activity() {
 
     private fun buildPageScript(url: String): String {
         val adblock = if (blockerReady && blockerEnabled) buildInjectionScript(url) else ""
-        return PLAYBACK_SCRIPT + "\n" + adblock
+        return PLAYBACK_SCRIPT + "\n" + CHROME_SCRIPT + "\n" + adblock
     }
+
+    private val CHROME_SCRIPT = """
+        (function(){
+          try {
+            if (window.__uniqChromeScript) return;
+            window.__uniqChromeScript = true;
+            var bridge = window.UniqChrome;
+            if (!bridge) return;
+            var shortsPattern = /\/(shorts|reel|reels|status)\//i;
+            var tiktokPattern = /(^|\.)tiktok\.com$/i;
+            var immersive = null;
+            var check = function(){
+              try {
+                var active = shortsPattern.test(location.href) ||
+                  (tiktokPattern.test(location.hostname) && /\/video\//i.test(location.pathname));
+                if (active !== immersive) { immersive = active; bridge.setImmersive(active); }
+              } catch(e) {}
+            };
+            var prev = new WeakMap();
+            var lastDocY = window.scrollY || 0;
+            var report = function(event){
+              try {
+                var docY = window.scrollY || document.documentElement.scrollTop || 0;
+                if (docY !== lastDocY) { lastDocY = docY; return; }
+                var target = event && event.target;
+                if (!target || target === document || target === window) return;
+                if (typeof target.scrollTop !== 'number') return;
+                var previous = prev.get(target);
+                if (previous === undefined) { prev.set(target, target.scrollTop); return; }
+                var delta = target.scrollTop - previous;
+                prev.set(target, target.scrollTop);
+                if (delta !== 0) bridge.onScrollDelta(Math.round(delta));
+              } catch(e) {}
+            };
+            window.addEventListener('scroll', report, true);
+            document.addEventListener('scroll', report, true);
+            setInterval(check, 700);
+            check();
+          } catch(e) {}
+        })();
+    """.trimIndent()
 
     private val PLAYBACK_SCRIPT = """
         (function(){
@@ -892,6 +946,29 @@ class BrowserActivity : Activity() {
     }
 
     private fun showToolbar() = setToolbarHidden(false)
+
+    private fun applyToolbarDelta(delta: Int) {
+        if (topBarHeight == 0 || toolbarAnimating || fullscreenHolder != null) return
+        if (pageImmersive || !::address.isInitialized || address.hasFocus()) return
+        if (delta == 0) return
+        hideAccum = (hideAccum + delta).coerceIn(-dp(160), dp(160))
+        if (delta > 0 && hideAccum >= dp(48)) {
+            hideToolbar()
+        } else if (delta < 0 && hideAccum <= -dp(48)) {
+            showToolbar()
+        }
+    }
+
+    private fun setPageImmersive(active: Boolean) {
+        if (pageImmersive == active) return
+        pageImmersive = active
+        if (active) {
+            hideAccum = 0
+            hideToolbar()
+        } else {
+            showToolbar()
+        }
+    }
 
     private fun hideToolbar() {
         if (::address.isInitialized && address.hasFocus()) return
@@ -1652,23 +1729,78 @@ class BrowserActivity : Activity() {
     }
 
     private fun openDownloaded(entry: DownloadInfo) {
-        if (entry.status == DownloadManager.STATUS_SUCCESSFUL && entry.localUri != null) {
-            try {
-                startActivity(
-                    Intent(Intent.ACTION_VIEW)
-                        .setDataAndType(entry.localUri, entry.mimeType?.takeIf { it.isNotBlank() } ?: "*/*")
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                )
-                return
-            } catch (_: Throwable) {
+        if (entry.status != DownloadManager.STATUS_SUCCESSFUL) {
+            val message = when (entry.status) {
+                DownloadManager.STATUS_FAILED -> "This download failed"
+                else -> "Still downloading"
             }
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            return
         }
-        val message = when (entry.status) {
-            DownloadManager.STATUS_SUCCESSFUL -> "No app can open this file"
-            DownloadManager.STATUS_FAILED -> "This download failed"
-            else -> "Still downloading"
+        val mime = resolveDownloadMime(entry)
+        val candidates = mutableListOf<Uri>()
+        try {
+            (getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager)
+                ?.getUriForDownloadedFile(entry.id)
+                ?.let { candidates.add(it) }
+        } catch (_: Throwable) {
         }
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        entry.localUri
+            ?.takeIf { it.scheme?.lowercase(Locale.ROOT) != "file" }
+            ?.let { if (it !in candidates) candidates.add(it) }
+        mediaStoreDownloadUri(entry)?.let { if (it !in candidates) candidates.add(it) }
+        if (candidates.isEmpty()) {
+            candidates.add(Uri.parse("content://downloads/all_downloads/${entry.id}"))
+        }
+        for (uri in candidates) {
+            if (launchFileView(uri, mime)) return
+            if (launchFileView(uri, "*/*")) return
+        }
+        Toast.makeText(this, "No installed app can open this file", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun launchFileView(uri: Uri, mime: String): Boolean {
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (intent.resolveActivity(packageManager) == null) return false
+            startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun resolveDownloadMime(entry: DownloadInfo): String {
+        val declared = entry.mimeType?.trim()?.lowercase(Locale.ROOT)
+            ?.takeIf { it.isNotBlank() && it != "application/octet-stream" && it != "binary/octet-stream" }
+        if (declared != null) return declared
+        val extension = entry.title.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "*/*"
+    }
+
+    private fun mediaStoreDownloadUri(entry: DownloadInfo): Uri? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        return try {
+            contentResolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Downloads._ID),
+                "${MediaStore.Downloads.DISPLAY_NAME} = ?",
+                arrayOf(entry.title),
+                "${MediaStore.Downloads._ID} DESC"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    ContentUris.withAppendedId(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID))
+                    )
+                } else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun loadDownloads(): List<DownloadInfo> {
@@ -1862,6 +1994,18 @@ class BrowserActivity : Activity() {
         @JavascriptInterface
         fun setPlaying(playing: Boolean) {
             runOnUiThread { onPlaybackChanged(playing) }
+        }
+    }
+
+    inner class ChromeBridge {
+        @JavascriptInterface
+        fun onScrollDelta(delta: Double) {
+            runOnUiThread { applyToolbarDelta(delta.toInt()) }
+        }
+
+        @JavascriptInterface
+        fun setImmersive(active: Boolean) {
+            runOnUiThread { setPageImmersive(active) }
         }
     }
 
@@ -2189,6 +2333,11 @@ class BrowserActivity : Activity() {
         holder.addView(view, FrameLayout.LayoutParams(-1, -1))
         root.addView(holder, FrameLayout.LayoutParams(-1, -1))
         fullscreenHolder = holder
+        // Follow the device sensor even when the system auto-rotate switch is off.
+        try {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        } catch (_: Throwable) {
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.decorView.systemUiVisibility = (
             View.SYSTEM_UI_FLAG_FULLSCREEN or
@@ -2220,6 +2369,10 @@ class BrowserActivity : Activity() {
         } catch (_: Throwable) {
         }
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        try {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } catch (_: Throwable) {
+        }
         if (::topBar.isInitialized) {
             topBar.visibility = View.VISIBLE
             topBar.translationY = 0f
