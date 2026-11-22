@@ -80,10 +80,24 @@ jobs:
         run: |
           set -euo pipefail
           apk="app/build/outputs/apk/release/app-release.apk"
-          response="$(curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors --retry-delay 5 --max-time 180 \
+          test -s "$apk"
+          echo "APK size: $(du -h "$apk" | cut -f1)"
+          response_file="$(mktemp)"
+          trap 'rm -f "$response_file"' EXIT
+          if ! http_code="$(curl --silent --show-error --retry 3 --retry-all-errors --retry-delay 5 --max-time 180 \
+            --output "$response_file" --write-out '%{http_code}' \
             -F 'reqtype=fileupload' \
-            -F "fileToUpload=@${apk};type=application/vnd.android.package-archive" \
-            https://catbox.moe/user/api.php)"
+            -F "fileToUpload=@${apk}" \
+            https://catbox.moe/user/api.php)"; then
+            echo "Catbox request failed:" >&2
+            cat "$response_file" >&2 || true
+            exit 1
+          fi
+          response="$(cat "$response_file")"
+          if [[ "$http_code" != "200" ]]; then
+            printf 'Catbox returned HTTP %s: %s\n' "$http_code" "$response" >&2
+            exit 1
+          fi
           if [[ "$response" != https://files.catbox.moe/* ]]; then
             echo "Catbox upload failed: $response" >&2
             exit 1
