@@ -175,10 +175,11 @@ class BrowserActivity : Activity() {
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var fullscreenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var fullscreenLandscape: Boolean? = null
+    private var fullscreenLocked = false
     private val fullscreenOrientationListener: OrientationEventListener by lazy {
         object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) {
-                if (fullscreenHolder == null || orientation == ORIENTATION_UNKNOWN) return
+                if (fullscreenHolder == null || fullscreenLocked || orientation == ORIENTATION_UNKNOWN) return
                 // Only upright portrait and both landscape sides; reverse orientations are
                 // never requested, so fullscreen video can't turn upside down.
                 val landscape = orientation in 45..135 || orientation in 225..315
@@ -186,7 +187,7 @@ class BrowserActivity : Activity() {
                 fullscreenLandscape = landscape
                 try {
                     requestedOrientation = if (landscape) {
-                        ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     } else {
                         ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     }
@@ -879,6 +880,29 @@ class BrowserActivity : Activity() {
                   (tiktokPattern.test(location.hostname) && /\/video\//i.test(location.pathname));
                 if (active !== immersive) { immersive = active; bridge.setImmersive(active); }
               } catch(e) {}
+            };
+            // Aspect ratio of what is being watched, so fullscreen can pick landscape for
+            // wide videos and stay portrait for vertical ones (shorts, reels, stories).
+            window.__uniqVideoAspect = function(){
+              try {
+                var ratioOf = function(v){
+                  try { return (v && v.videoWidth && v.videoHeight) ? (v.videoWidth / v.videoHeight) : null; } catch(e) { return null; }
+                };
+                var el = document.fullscreenElement || document.webkitFullscreenElement;
+                var first = el ? (el.tagName === 'VIDEO' ? el : (el.querySelector ? el.querySelector('video') : null)) : null;
+                var direct = ratioOf(first);
+                if (direct !== null) return String(direct);
+                var vids = document.querySelectorAll('video');
+                var best = null, score = -1;
+                for (var i = 0; i < vids.length; i++) {
+                  var v = vids[i];
+                  var ratio = ratioOf(v);
+                  if (ratio === null) continue;
+                  var s = (v.paused ? 0 : 1e9) + (v.clientWidth || 0) * (v.clientHeight || 0);
+                  if (s > score) { score = s; best = ratio; }
+                }
+                return best === null ? '' : String(best);
+              } catch(e) { return ''; }
             };
             var prev = new WeakMap();
             var lastDocY = window.scrollY || 0;
@@ -2983,6 +3007,41 @@ class BrowserActivity : Activity() {
         return output
     }
 
+    private fun queryVideoAspectRatio() {
+        val web = tabs.getOrNull(activeTab)?.webView ?: return
+        try {
+            web.evaluateJavascript(
+                "(function(){try{return window.__uniqVideoAspect ? window.__uniqVideoAspect() : '';}catch(e){return '';}})()"
+            ) { raw ->
+                val ratio = raw?.trim('"')?.trim()?.toDoubleOrNull() ?: return@evaluateJavascript
+                applyFullscreenVideoOrientation(ratio)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun applyFullscreenVideoOrientation(ratio: Double) {
+        if (fullscreenHolder == null || ratio <= 0.0) return
+        // Wide videos (YouTube, movies) go landscape; vertical ones (shorts, reels) stay
+        // portrait. Near-square videos are left to the phone's own sensor.
+        val landscape = ratio >= 1.05
+        val portrait = ratio <= 0.95
+        if (!landscape && !portrait) {
+            fullscreenLocked = false
+            return
+        }
+        fullscreenLocked = true
+        fullscreenLandscape = landscape
+        try {
+            requestedOrientation = if (landscape) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun enterFullscreen(view: View, callback: WebChromeClient.CustomViewCallback?) {
         if (fullscreenHolder != null) {
             callback?.onCustomViewHidden()
@@ -3009,6 +3068,8 @@ class BrowserActivity : Activity() {
         // upright portrait and the two landscape sides (never reverse/upside down).
         fullscreenOrientation = requestedOrientation
         fullscreenLandscape = null
+        fullscreenLocked = false
+        queryVideoAspectRatio()
         try {
             if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -3052,6 +3113,7 @@ class BrowserActivity : Activity() {
         } catch (_: Throwable) {
         }
         fullscreenLandscape = null
+        fullscreenLocked = false
         try {
             requestedOrientation = fullscreenOrientation
         } catch (_: Throwable) {
