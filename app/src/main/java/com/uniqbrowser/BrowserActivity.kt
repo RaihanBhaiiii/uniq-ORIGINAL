@@ -1,7 +1,9 @@
 package com.uniqbrowser
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -9,14 +11,15 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.content.Context
-import android.text.InputType
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -24,12 +27,12 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.webkit.ScriptHandler
@@ -38,23 +41,22 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class BrowserActivity : Activity() {
-    private val bg = Color.rgb(17, 18, 22)
-    private val surface = Color.rgb(28, 30, 36)
-    private val raised = Color.rgb(37, 40, 48)
-    private val fg = Color.rgb(240, 241, 245)
-    private val muted = Color.rgb(158, 162, 174)
-    private val accent = Color.rgb(166, 200, 255)
+    private val bg = Color.WHITE
+    private val surface = Color.rgb(241, 243, 244)
+    private val raised = Color.rgb(232, 234, 237)
+    private val fg = Color.rgb(32, 33, 36)
+    private val muted = Color.rgb(95, 99, 104)
+    private val accent = Color.rgb(26, 115, 232)
+    private val scrim = Color.argb(120, 0, 0, 0)
 
     private data class BrowserTab(
         var title: String = "New tab",
         @Volatile var url: String = "",
         @Volatile var previousUrl: String = "",
         var webView: WebView? = null,
-        var blocked: AtomicInteger = AtomicInteger(0),
         var startScript: ScriptHandler? = null,
         var documentStartReady: Boolean = false
     )
@@ -62,50 +64,67 @@ class BrowserActivity : Activity() {
     private val tabs = mutableListOf<BrowserTab>()
     private var activeTab = 0
     private var blockerReady = false
+    private var blockerError = false
     private var blockerEnabled = true
     private var pendingUrl: String? = null
 
+    private lateinit var root: FrameLayout
+    private lateinit var topBar: LinearLayout
     private lateinit var pageArea: FrameLayout
     private lateinit var address: EditText
-    private lateinit var goButton: TextView
-    private lateinit var shieldButton: TextView
-    private lateinit var progress: ProgressBar
-    private lateinit var status: TextView
     private lateinit var tabsButton: TextView
-    private lateinit var homePanel: View
+    private lateinit var progress: ProgressBar
+    private var topBarHeight = 0
+    private var toolbarHidden = false
+    private var toolbarAnimator: ValueAnimator? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = bg
         window.navigationBarColor = bg
+        var flags = window.decorView.systemUiVisibility
+        if (Build.VERSION.SDK_INT >= 26) {
+            flags = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        }
+        window.decorView.systemUiVisibility = flags
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         buildBrowserUi()
         addTab()
         intent?.data?.toString()?.let { pendingUrl = it }
-        initializeBraveBlocker()
+        startBlocker()
     }
 
     private fun buildBrowserUi() {
-        val root = LinearLayout(this).apply {
+        root = FrameLayout(this).apply { setBackgroundColor(bg) }
+        val content = FrameLayout(this).apply { setBackgroundColor(bg) }
+
+        pageArea = FrameLayout(this).apply { setBackgroundColor(bg) }
+        content.addView(pageArea, FrameLayout.LayoutParams(-1, -1))
+
+        topBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
+            elevation = dp(2).toFloat()
         }
 
-        val addressRow = LinearLayout(this).apply {
+        val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(6))
+            setPadding(dp(2), dp(7), dp(2), dp(5))
         }
+        toolbar.addView(glyphButton("‹") { goBack() }, LinearLayout.LayoutParams(dp(38), dp(44)))
+        toolbar.addView(glyphButton("›") { goForward() }, LinearLayout.LayoutParams(dp(38), dp(44)))
+
         address = EditText(this).apply {
-            hint = "Search or enter address"
+            hint = "Search or type URL"
             setHintTextColor(muted)
             setTextColor(fg)
             textSize = 15f
             setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO
-            setPadding(dp(16), 0, dp(12), 0)
-            background = rounded(surface, dp(24))
+            setPadding(dp(18), 0, dp(14), 0)
+            background = rounded(surface, dp(20))
             setSelectAllOnFocus(true)
             setOnEditorActionListener { _, actionId, event ->
                 if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
@@ -114,27 +133,27 @@ class BrowserActivity : Activity() {
                 } else false
             }
         }
-        addressRow.addView(address, LinearLayout.LayoutParams(0, dp(48), 1f))
-        goButton = textButton("Go", accent) { openAddress() }
-        addressRow.addView(goButton, LinearLayout.LayoutParams(dp(48), dp(48)))
-        root.addView(addressRow)
+        toolbar.addView(address, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+            leftMargin = dp(2)
+            rightMargin = dp(4)
+        })
 
-        val shieldRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), 0, dp(16), dp(8))
+        tabsButton = TextView(this).apply {
+            text = "1"
+            textSize = 13f
+            setTextColor(fg)
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = outlinedSurface()
+            setPadding(0, 0, 0, dp(1))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { showTabSwitcher() }
         }
-        status = TextView(this).apply {
-            text = "Starting Brave protection…"
-            textSize = 12f
-            setTextColor(muted)
-        }
-        shieldButton = textButton("Shield · ON", accent) { toggleProtection() }.apply {
-            textSize = 12f
-        }
-        shieldRow.addView(status, LinearLayout.LayoutParams(0, dp(34), 1f))
-        shieldRow.addView(shieldButton)
-        root.addView(shieldRow)
+        toolbar.addView(tabsButton, LinearLayout.LayoutParams(dp(40), dp(34)).apply { rightMargin = dp(2) })
+
+        toolbar.addView(glyphButton("\u22ee") { showMenu() }, LinearLayout.LayoutParams(dp(42), dp(44)))
+        topBar.addView(toolbar, LinearLayout.LayoutParams(-1, -2))
 
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -143,55 +162,49 @@ class BrowserActivity : Activity() {
             progressBackgroundTintList = android.content.res.ColorStateList.valueOf(surface)
             visibility = View.GONE
         }
-        root.addView(progress, LinearLayout.LayoutParams(-1, dp(2)))
+        topBar.addView(progress, LinearLayout.LayoutParams(-1, dp(2)))
 
-        pageArea = FrameLayout(this).apply { setBackgroundColor(bg) }
-        root.addView(pageArea, LinearLayout.LayoutParams(-1, 0, 1f))
-
-        val bottom = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(dp(6), dp(6), dp(6), dp(8))
-            setBackgroundColor(bg)
-        }
-        bottom.addView(textButton("‹", fg) { goBack() }, weightedButton())
-        bottom.addView(textButton("›", fg) { goForward() }, weightedButton())
-        bottom.addView(textButton("Home", fg) { showHome() }, weightedButton())
-        tabsButton = textButton("Tabs 1", fg) { showTabs() }
-        bottom.addView(tabsButton, weightedButton())
-        bottom.addView(textButton("Menu", fg) { showMenu() }, weightedButton())
-        root.addView(bottom)
-
+        content.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        root.addView(content, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
+
+        topBar.post {
+            topBarHeight = topBar.height
+            if (!toolbarHidden) applyToolbarOffset(0)
+        }
+        address.setOnFocusChangeListener { _, hasFocus -> if (hasFocus) showToolbar() }
     }
 
-    private fun initializeBraveBlocker() {
-        status.text = "Loading Brave filter engine…"
+    private fun startBlocker() {
+        blockerError = false
         thread(name = "brave-filter-init") {
             try {
                 val filters = assets.open("filters.txt").bufferedReader(Charsets.UTF_8).use { it.readText() }
                 val resources = assets.open("brave-resources.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
                 val ready = NativeAdBlocker.nativeInit(filters, resources)
                 runOnUiThread {
-                    blockerReady = ready
                     if (!ready) {
-                        status.text = "Protection failed to load · browsing paused"
-                        address.isEnabled = false
+                        onBlockerFailed()
                         return@runOnUiThread
                     }
+                    blockerReady = true
+                    blockerError = false
                     address.isEnabled = true
-                    refreshStatus()
-                    pendingUrl?.let { pendingUrl = null; navigate(it) }
+                    pendingUrl?.let { url -> pendingUrl = null; navigate(url) }
+                    renderActiveTab()
                 }
             } catch (_: Throwable) {
-                runOnUiThread {
-                    blockerReady = false
-                    status.text = "Protection failed to load · browsing paused"
-                    address.isEnabled = false
-                    Toast.makeText(this, "Brave protection could not start. Browsing is paused.", Toast.LENGTH_LONG).show()
-                }
+                runOnUiThread { onBlockerFailed() }
             }
         }
+    }
+
+    private fun onBlockerFailed() {
+        blockerReady = false
+        blockerError = true
+        address.isEnabled = false
+        Toast.makeText(this, "Ad blocking could not start. Open Settings to retry.", Toast.LENGTH_LONG).show()
+        renderActiveTab()
     }
 
     private fun addTab() {
@@ -201,112 +214,143 @@ class BrowserActivity : Activity() {
     }
 
     private fun renderActiveTab() {
-        if (tabs.isEmpty()) addTab()
+        if (tabs.isEmpty()) {
+            tabs.add(BrowserTab())
+            activeTab = 0
+        }
         val tab = tabs[activeTab]
         pageArea.removeAllViews()
         val web = tab.webView
         if (web == null || tab.url.isBlank()) {
-            homePanel = buildHomePanel()
-            pageArea.addView(homePanel, FrameLayout.LayoutParams(-1, -1))
+            pageArea.addView(buildHomePanel(), FrameLayout.LayoutParams(-1, -1))
             address.setText("")
+            showToolbar()
         } else {
-            web.visibility = View.VISIBLE
             pageArea.addView(web, FrameLayout.LayoutParams(-1, -1))
             address.setText(tab.url)
         }
-        tabsButton.text = "Tabs ${tabs.size}"
-        refreshStatus()
+        updateTabsButton()
+    }
+
+    private fun updateTabsButton() {
+        if (::tabsButton.isInitialized) tabsButton.text = tabs.size.toString()
     }
 
     private fun buildHomePanel(): View {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             setBackgroundColor(bg)
+            attachScrollHide(this)
         }
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(46), dp(24), dp(30))
+            setPadding(dp(24), dp(40), dp(24), dp(28))
             setBackgroundColor(bg)
         }
-        val brand = TextView(this).apply {
-            this.text = "uniq"
-            textSize = 42f
+        column.addView(TextView(this).apply {
+            text = "uniq"
+            textSize = 40f
             setTextColor(fg)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            letterSpacing = 0.025f
-        }
-        column.addView(brand)
-        column.addView(TextView(this).apply {
-            text = "A calmer web, with Brave protection."
-            textSize = 15f
-            setTextColor(muted)
-            setPadding(0, dp(4), 0, dp(24))
+            letterSpacing = 0.01f
         })
-
-        val searchCard = TextView(this).apply {
-            text = "Search the web or enter an address above"
+        column.addView(TextView(this).apply {
+            text = "The web, without the noise."
             textSize = 14f
             setTextColor(muted)
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), 0, dp(16), 0)
-            background = rounded(surface, dp(18))
-            setOnClickListener { address.requestFocus(); showKeyboard() }
-        }
-        column.addView(searchCard, LinearLayout.LayoutParams(-1, dp(54)))
+            setPadding(0, dp(2), 0, dp(26))
+        })
 
-        val section = TextView(this).apply {
+        if (!blockerReady) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(18), dp(16), dp(18), dp(16))
+                background = rounded(surface, dp(16))
+            }
+            card.addView(TextView(this).apply {
+                text = if (blockerError) "Ad blocking failed to load" else "Starting ad blocking\u2026"
+                textSize = 15f
+                setTextColor(fg)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            card.addView(TextView(this).apply {
+                text = if (blockerError) "Browsing stays paused until the filter engine is ready." else "Loading the bundled Brave filter lists."
+                textSize = 13f
+                setTextColor(muted)
+                setPadding(0, dp(6), 0, 0)
+            })
+            if (blockerError) {
+                card.addView(TextView(this).apply {
+                    text = "Retry"
+                    textSize = 14f
+                    setTextColor(accent)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(0, dp(12), 0, 0)
+                    isClickable = true
+                    setOnClickListener { startBlocker() }
+                })
+            }
+            column.addView(card, LinearLayout.LayoutParams(-1, -2))
+            scroll.addView(column)
+            return scroll
+        }
+
+        column.addView(TextView(this).apply {
+            text = "Search or type URL"
+            textSize = 15f
+            setTextColor(muted)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), 0, dp(20), 0)
+            background = rounded(surface, dp(26))
+            setOnClickListener { address.requestFocus(); showKeyboard() }
+        }, LinearLayout.LayoutParams(-1, dp(52)))
+
+        column.addView(TextView(this).apply {
             text = "SHORTCUTS"
             textSize = 11f
             setTextColor(muted)
             letterSpacing = 0.08f
-            setPadding(dp(2), dp(28), 0, dp(12))
-        }
-        column.addView(section)
+            setPadding(dp(4), dp(28), 0, dp(14))
+        })
+
         val shortcuts = listOf(
             "Google" to "https://www.google.com",
             "YouTube" to "https://www.youtube.com",
             "Wikipedia" to "https://www.wikipedia.org",
             "GitHub" to "https://github.com"
         )
-        shortcuts.chunked(2).forEach { pair ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            pair.forEach { (label, url) ->
-                val tile = TextView(this).apply {
-                    text = label
-                    textSize = 14f
-                    setTextColor(fg)
-                    gravity = Gravity.CENTER
-                    background = rounded(surface, dp(16))
-                    setOnClickListener { navigate(url) }
-                }
-                row.addView(tile, LinearLayout.LayoutParams(0, dp(58), 1f).apply {
-                    if (row.childCount > 0) leftMargin = dp(10)
-                    bottomMargin = dp(10)
-                })
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+        }
+        shortcuts.forEach { (label, url) ->
+            val tile = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                isClickable = true
+                setOnClickListener { navigate(url) }
             }
-            if (pair.size == 1) row.addView(View(this), LinearLayout.LayoutParams(0, dp(58), 1f))
-            column.addView(row)
+            tile.addView(TextView(this).apply {
+                text = label.take(1).uppercase(Locale.ROOT)
+                textSize = 20f
+                setTextColor(accent)
+                gravity = Gravity.CENTER
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                background = circle(surface)
+            }, LinearLayout.LayoutParams(dp(56), dp(56)))
+            tile.addView(TextView(this).apply {
+                text = label
+                textSize = 12f
+                setTextColor(fg)
+                gravity = Gravity.CENTER
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(8), 0, 0)
+            }, LinearLayout.LayoutParams(-1, -2))
+            row.addView(tile, LinearLayout.LayoutParams(0, -2, 1f))
         }
+        column.addView(row, LinearLayout.LayoutParams(-1, -2))
 
-        val shieldCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = rounded(surface, dp(16))
-            setOnClickListener { showProtectionDetails() }
-        }
-        shieldCard.addView(TextView(this).apply {
-            text = "Brave shield is ${if (blockerReady && blockerEnabled) "on" else "starting"}"
-            textSize = 14f
-            setTextColor(fg)
-            typeface = Typeface.DEFAULT_BOLD
-        })
-        shieldCard.addView(TextView(this).apply {
-            text = "${tabs.getOrNull(activeTab)?.blocked?.get() ?: 0} requests blocked on this tab"
-            textSize = 12f
-            setTextColor(muted)
-            setPadding(0, dp(5), 0, 0)
-        })
-        column.addView(shieldCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
         scroll.addView(column)
         return scroll
     }
@@ -324,6 +368,7 @@ class BrowserActivity : Activity() {
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             if (Build.VERSION.SDK_INT >= 26) settings.safeBrowsingEnabled = true
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+            attachScrollHide(this)
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest): WebResourceResponse? {
                     val requestUrl = request.url.toString()
@@ -341,7 +386,6 @@ class BrowserActivity : Activity() {
                         true
                     }
                     if (!blocked) return null
-                    tab.blocked.incrementAndGet()
                     return WebResourceResponse(
                         "text/plain", "UTF-8", 403, "Blocked by Brave protection",
                         mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(ByteArray(0))
@@ -370,9 +414,9 @@ class BrowserActivity : Activity() {
                         tab.title = Uri.parse(url).host ?: url
                         if (tabs.getOrNull(activeTab) === tab) {
                             address.setText(url)
+                            showToolbar()
                             this@BrowserActivity.progress.visibility = View.VISIBLE
                             this@BrowserActivity.progress.progress = 8
-                            refreshStatus()
                         }
                     }
                 }
@@ -380,8 +424,7 @@ class BrowserActivity : Activity() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     this@BrowserActivity.progress.visibility = View.GONE
-                    if (url != null && !tab.documentStartReady && blockerReady) injectPageRules(view, url)
-                    refreshStatus()
+                    if (url != null && !tab.documentStartReady && blockerReady && blockerEnabled) injectPageRules(view, url)
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -394,7 +437,6 @@ class BrowserActivity : Activity() {
 
                 override fun onReceivedTitle(view: WebView?, pageTitle: String?) {
                     if (!pageTitle.isNullOrBlank()) tab.title = pageTitle
-                    if (tabs.getOrNull(activeTab) === tab) tabsButton.text = "Tabs ${tabs.size}"
                 }
             }
             setDownloadListener { url, _, _, _, _ ->
@@ -410,7 +452,7 @@ class BrowserActivity : Activity() {
         tab.startScript?.remove()
         tab.startScript = null
         tab.documentStartReady = false
-        if (!blockerReady) return
+        if (!blockerReady || !blockerEnabled) return
         val script = buildInjectionScript(url)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             try {
@@ -502,7 +544,6 @@ class BrowserActivity : Activity() {
     private fun navigate(url: String) {
         if (!blockerReady) {
             pendingUrl = url
-            status.text = "Waiting for Brave protection…"
             return
         }
         val tab = tabs.getOrNull(activeTab) ?: run { addTab(); tabs[activeTab] }
@@ -510,15 +551,16 @@ class BrowserActivity : Activity() {
         tab.previousUrl = tab.url
         tab.url = url
         tab.title = Uri.parse(url).host ?: url
-        tab.blocked.set(0)
         pageArea.removeAllViews()
         pageArea.addView(web, FrameLayout.LayoutParams(-1, -1))
         address.setText(url)
+        address.clearFocus()
         installPageRules(tab, url)
+        showToolbar()
         progress.visibility = View.VISIBLE
         progress.progress = 0
         web.loadUrl(url)
-        refreshStatus()
+        updateTabsButton()
     }
 
     private fun showHome() {
@@ -544,83 +586,299 @@ class BrowserActivity : Activity() {
         tabs.getOrNull(activeTab)?.webView?.reload() ?: showHome()
     }
 
-    private fun toggleProtection() {
-        blockerEnabled = !blockerEnabled
-        shieldButton.text = if (blockerEnabled) "Shield · ON" else "Shield · OFF"
-        refreshStatus()
-    }
-
-    private fun refreshStatus() {
-        if (!::status.isInitialized) return
-        val count = tabs.getOrNull(activeTab)?.blocked?.get() ?: 0
-        status.text = when {
-            !blockerReady -> "Loading Brave protection…"
-            blockerEnabled -> "Brave protection on · $count blocked"
-            else -> "Brave protection off · $count blocked"
-        }
-        if (::shieldButton.isInitialized) shieldButton.text = if (blockerEnabled) "Shield · ON" else "Shield · OFF"
-    }
-
-    private fun showProtectionDetails() {
-        val count = tabs.getOrNull(activeTab)?.blocked?.get() ?: 0
-        AlertDialog.Builder(this)
-            .setTitle("Brave protection")
-            .setMessage("${if (blockerEnabled) "Protection is on" else "Protection is off"} for this browser.\n\n$count requests blocked in this tab. The filter engine and bundled lists are from Brave's adblock-rust project.")
-            .setPositiveButton(if (blockerEnabled) "Turn off" else "Turn on") { _, _ -> toggleProtection() }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun showTabs() {
-        val labels = tabs.mapIndexed { index, tab ->
-            val current = if (index == activeTab) "• " else "  "
-            "$current${tab.title}\n${tab.url.ifBlank { "New tab" }}"
-        }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Tabs · ${tabs.size}")
-            .setItems(labels) { _, index ->
-                activeTab = index
-                renderActiveTab()
+    private fun attachScrollHide(view: View) {
+        view.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+            if (topBarHeight == 0) return@setOnScrollChangeListener
+            val delta = scrollY - oldScrollY
+            when {
+                scrollY <= dp(8) -> showToolbar()
+                delta > dp(8) -> hideToolbar()
+                delta < -dp(8) -> showToolbar()
             }
-            .setPositiveButton("New tab") { _, _ -> addTab() }
-            .setNegativeButton("Close current") { _, _ -> closeCurrentTab() }
-            .show()
+        }
     }
 
-    private fun closeCurrentTab() {
+    private fun showToolbar() = setToolbarHidden(false)
+
+    private fun hideToolbar() {
+        if (::address.isInitialized && address.hasFocus()) return
+        setToolbarHidden(true)
+    }
+
+    private fun setToolbarHidden(hidden: Boolean) {
+        if (toolbarHidden == hidden || topBarHeight == 0) return
+        toolbarHidden = hidden
+        toolbarAnimator?.cancel()
+        val from = if (hidden) 0 else topBarHeight
+        val to = if (hidden) topBarHeight else 0
+        toolbarAnimator = ValueAnimator.ofInt(from, to).apply {
+            duration = 180L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { applyToolbarOffset(it.animatedValue as Int) }
+            start()
+        }
+    }
+
+    private fun applyToolbarOffset(offset: Int) {
+        if (!::topBar.isInitialized || !::pageArea.isInitialized) return
+        topBar.translationY = -offset.toFloat()
+        pageArea.setPadding(0, (topBarHeight - offset).coerceAtLeast(0), 0, 0)
+    }
+
+    private fun showTabSwitcher() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+        }
+        overlay.setOnClickListener { root.removeView(overlay) }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Tabs"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(TextView(this).apply {
+            text = "New tab"
+            textSize = 14f
+            setTextColor(accent)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            isClickable = true
+            setOnClickListener {
+                root.removeView(overlay)
+                addTab()
+            }
+        })
+        header.addView(glyphButton("\u2715") { root.removeView(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "${tabs.size} open"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, dp(12))
+        })
+
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        tabs.forEachIndexed { index, tab ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(6), dp(12))
+                background = rounded(if (index == activeTab) raised else surface, dp(14))
+                isClickable = true
+                setOnClickListener {
+                    activeTab = index
+                    root.removeView(overlay)
+                    renderActiveTab()
+                }
+            }
+            val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            labels.addView(TextView(this).apply {
+                text = tab.title.ifBlank { "New tab" }
+                textSize = 14f
+                setTextColor(fg)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(-1, -2))
+            labels.addView(TextView(this).apply {
+                text = tab.url.ifBlank { "New tab" }
+                textSize = 12f
+                setTextColor(muted)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(3), 0, 0)
+            }, LinearLayout.LayoutParams(-1, -2))
+            card.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+            card.addView(glyphButton("\u2715") {
+                closeTab(index)
+                root.removeView(overlay)
+                if (tabs.isNotEmpty()) showTabSwitcher()
+            }, LinearLayout.LayoutParams(dp(40), dp(40)))
+            list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        }
+
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        scroll.addView(list)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun closeTab(index: Int) {
         if (tabs.size <= 1) {
             val tab = tabs[0]
+            tab.startScript?.remove()
             tab.webView?.let { pageArea.removeView(it); it.stopLoading(); it.destroy() }
             tabs[0] = BrowserTab()
             activeTab = 0
         } else {
-            val removed = tabs.removeAt(activeTab)
+            val removed = tabs.removeAt(index)
             removed.startScript?.remove()
             removed.webView?.let { pageArea.removeView(it); it.stopLoading(); it.destroy() }
-            activeTab = (activeTab - 1).coerceAtLeast(0)
+            activeTab = activeTab.coerceAtMost(tabs.lastIndex)
         }
         renderActiveTab()
     }
 
     private fun showMenu() {
-        val items = arrayOf("New tab", "Find in page", "Share page", "Clear browsing data", "Reload")
+        val items = arrayOf("New tab", "Find in page", "Share page", "Reload", "Clear browsing data", "Settings")
         AlertDialog.Builder(this)
-            .setTitle("Menu")
             .setItems(items) { _, index ->
                 when (index) {
                     0 -> addTab()
                     1 -> findInPage()
                     2 -> sharePage()
-                    3 -> clearBrowsingData()
-                    4 -> reload()
+                    3 -> reload()
+                    4 -> clearBrowsingData()
+                    5 -> showSidebar()
                 }
             }
-            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showSidebar() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panelWidth = minOf(dp(300), (resources.displayMetrics.widthPixels * 0.84f).toInt())
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            elevation = dp(8).toFloat()
+        }
+        overlay.setOnClickListener { dismissSidebar(overlay, panel) }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Settings"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { dismissSidebar(overlay, panel) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "uniq browser"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, dp(16))
+        })
+
+        val toggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(6), dp(10))
+            background = rounded(surface, dp(14))
+        }
+        val toggleLabels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        toggleLabels.addView(TextView(this).apply {
+            text = "Ad blocking"
+            textSize = 15f
+            setTextColor(fg)
+        })
+        toggleLabels.addView(TextView(this).apply {
+            text = if (blockerReady) "Brave filter engine" else "Not ready"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+        toggleRow.addView(toggleLabels, LinearLayout.LayoutParams(0, -2, 1f))
+        val blockerSwitch = Switch(this).apply {
+            isChecked = blockerEnabled
+            isEnabled = blockerReady
+            setOnCheckedChangeListener { _, checked ->
+                blockerEnabled = checked
+                Toast.makeText(
+                    this@BrowserActivity,
+                    if (checked) "Ad blocking on" else "Ad blocking off",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        toggleRow.addView(blockerSwitch)
+        panel.addView(toggleRow, LinearLayout.LayoutParams(-1, -2))
+
+        if (!blockerReady) {
+            panel.addView(settingsRow("Retry ad blocking") {
+                overlay.let { root.removeView(it) }
+                startBlocker()
+            })
+        }
+
+        panel.addView(settingsRow("Find in page") {
+            dismissSidebar(overlay, panel)
+            findInPage()
+        })
+        panel.addView(settingsRow("Share page") {
+            dismissSidebar(overlay, panel)
+            sharePage()
+        })
+        panel.addView(settingsRow("Clear browsing data") {
+            dismissSidebar(overlay, panel)
+            clearBrowsingData()
+        })
+        panel.addView(settingsRow("About Uniq Browser") { showAbout() })
+
+        panel.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
+        panel.addView(TextView(this).apply {
+            text = "Network filtering by Brave adblock-rust"
+            textSize = 11f
+            setTextColor(muted)
+            setPadding(dp(4), dp(8), 0, dp(4))
+        })
+
+        overlay.addView(panel, FrameLayout.LayoutParams(panelWidth, -1, Gravity.END))
+        root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        panel.translationX = panelWidth.toFloat()
+        panel.animate().translationX(0f).setDuration(200).start()
+    }
+
+    private fun dismissSidebar(overlay: View, panel: View) {
+        panel.animate().translationX(panel.width.toFloat()).setDuration(160).withEndAction {
+            root.removeView(overlay)
+        }.start()
+    }
+
+    private fun settingsRow(label: String, action: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 15f
+        setTextColor(fg)
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(14), dp(15), dp(14), dp(15))
+        isClickable = true
+        setOnClickListener { action() }
+    }
+
+    private fun showAbout() {
+        val version = try {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        } catch (_: Throwable) {
+            "1.0.0"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Uniq Browser")
+            .setMessage(
+                "Version $version\n\nA lightweight WebView browser with network and cosmetic filtering from Brave's adblock-rust engine. Bundled filter lists are a pinned snapshot and are not updated live."
+            )
+            .setPositiveButton("Close", null)
             .show()
     }
 
     private fun findInPage() {
-        val input = EditText(this).apply { hint = "Find on page"; setTextColor(fg); setHintTextColor(muted) }
+        val input = EditText(this).apply {
+            hint = "Find on page"
+            setTextColor(fg)
+            setHintTextColor(muted)
+        }
         AlertDialog.Builder(this).setTitle("Find in page").setView(input)
             .setPositiveButton("Find") { _, _ -> tabs.getOrNull(activeTab)?.webView?.findAllAsync(input.text.toString()) }
             .setNegativeButton("Close", null).show()
@@ -630,7 +888,8 @@ class BrowserActivity : Activity() {
         val url = tabs.getOrNull(activeTab)?.url.orEmpty()
         if (url.isBlank()) return
         startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"; putExtra(Intent.EXTRA_TEXT, url)
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, url)
         }, "Share page"))
     }
 
@@ -653,22 +912,30 @@ class BrowserActivity : Activity() {
         }
     }
 
-    private fun textButton(label: String, color: Int, action: () -> Unit): TextView = TextView(this).apply {
+    private fun glyphButton(label: String, action: () -> Unit): TextView = TextView(this).apply {
         text = label
-        textSize = 14f
-        setTextColor(color)
+        textSize = 24f
+        setTextColor(fg)
         gravity = Gravity.CENTER
-        setPadding(dp(10), dp(8), dp(10), dp(8))
         isClickable = true
         isFocusable = true
         setOnClickListener { action() }
     }
 
-    private fun weightedButton() = LinearLayout.LayoutParams(0, dp(48), 1f)
-
     private fun rounded(color: Int, radius: Int): GradientDrawable = GradientDrawable().apply {
         setColor(color)
         cornerRadius = radius.toFloat()
+    }
+
+    private fun circle(color: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(color)
+    }
+
+    private fun outlinedSurface(): GradientDrawable = GradientDrawable().apply {
+        setColor(bg)
+        cornerRadius = dp(7).toFloat()
+        setStroke(dp(1), muted)
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -676,7 +943,13 @@ class BrowserActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         val web = tabs.getOrNull(activeTab)?.webView
-        if (web?.canGoBack() == true) web.goBack() else if (tabs.size > 1) closeCurrentTab() else showHome()
+        if (web?.canGoBack() == true) {
+            web.goBack()
+        } else if (tabs.size > 1) {
+            closeTab(activeTab)
+        } else {
+            showHome()
+        }
     }
 
     override fun onDestroy() {

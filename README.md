@@ -1,14 +1,16 @@
 # Uniq Browser
 
-A lightweight native Kotlin Android browser using the Android System WebView and Brave's Rust adblock engine. The interface is a clean-room visual recreation inspired by Webvium's published dark design; it does not copy Webvium's private browser source.
+A lightweight native Kotlin Android browser using the Android System WebView and Brave's Rust adblock engine. The interface is a clean-room Chrome-style layout built from Android platform views: one top toolbar with the address bar, tab count, and overflow menu, a toolbar that slides away while scrolling, a tab switcher, and a settings sidebar.
 
 ## What is included
 
 - Android 7.0 / API 24 minimum.
-- Native address/search bar, home screen shortcuts, back/forward/home controls, tab switcher, menu, find-in-page, share, and clear-data actions.
+- Chrome-style top toolbar only: back/forward, address/search bar, tab-count button, and overflow menu. No bottom navigation bar.
+- The toolbar hides while scrolling down and returns when scrolling up, at the top of a page, or when the address bar is focused.
+- Home screen shortcuts, tab switcher, find-in-page, share, clear-data actions, and a settings sidebar with an ad-blocking switch. Blocked-request totals are not shown in the UI.
 - Brave `adblock-rust` 0.13.6, compiled as JNI libraries for `arm64-v8a` and `armeabi-v7a`.
 - Brave-maintained network filters and Brave resource data bundled for first-run use. No uBlock Origin engine or filter-list snapshots are included.
-- WebView request interception backed by the Rust engine, per-tab blocked-request counts, domain-specific cosmetic CSS, and scriptlet injection. Document-start injection is used when the installed Android System WebView supports it, with a post-load fallback otherwise.
+- WebView request interception backed by the Rust engine, domain-specific cosmetic CSS, and scriptlet injection. Document-start injection is used when the installed Android System WebView supports it, with a post-load fallback otherwise.
 - GitHub Actions builds and signs a minified release APK with a fresh temporary key, then publishes it as a private GitHub Release asset on main-branch pushes and manual runs. Pull-request runs do not publish APKs.
 
 ## Build and test
