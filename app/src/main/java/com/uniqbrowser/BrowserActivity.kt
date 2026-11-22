@@ -190,7 +190,9 @@ class BrowserActivity : Activity() {
             ""
         }
         val major = Regex("Chrome/(\\d+)").find(real)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        if (major >= 120) {
+        // Chrome 100+ is plenty for Google's modern results page, and Android 7 devices
+        // (Chrome/WebView 119 is the last build for Nougat) keep their real version.
+        if (major >= 100) {
             real.replace("; wv)", ")").replace("; wv;", ";").replace(" Version/4.0", "")
         } else {
             val android = Build.VERSION.RELEASE?.takeIf { it.isNotBlank() } ?: "14"
@@ -198,7 +200,7 @@ class BrowserActivity : Activity() {
                 .replace(';', ' ').replace(')', ' ').replace('(', ' ')
                 .trim().ifEmpty { "K" }
             "Mozilla/5.0 (Linux; Android $android; $model) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                "(KHTML, like Gecko) Chrome/119.0.6045.193 Mobile Safari/537.36"
         }
     }
 
