@@ -1,13 +1,17 @@
 # Uniq Browser
 
-A lightweight native Kotlin Android browser using the Android System WebView and Brave's Rust adblock engine. The interface is a clean-room Chrome-style layout built from Android platform views: one top toolbar with a home button, pill-shaped address bar, new-tab button, tab count, and overflow menu, a toolbar that slides away while scrolling, a tab switcher, and a settings sidebar.
+A lightweight native Kotlin Android browser using the Android System WebView and Brave's Rust adblock engine. The interface is a clean-room Chrome-style layout built from Android platform views: one top toolbar with a home button, pill-shaped address bar, new-tab button, tab count, and a settings button, a toolbar that slides away while scrolling, pull-to-refresh, a tab switcher, and a settings sidebar. The app is branded Uniq, with a gradient launcher icon and an "Uniq" home screen.
 
 ## What is included
 
 - Android 7.0 / API 24 minimum.
-- Chrome-style top toolbar only: home, address/search bar, new tab, tab-count box, and overflow menu, with a hairline divider under it. No bottom navigation bar. Back and forward live in the overflow menu and the system back button.
-- The toolbar hides while scrolling down and returns when scrolling up, at the top of a page, or when the address bar is focused.
-- Home screen shortcuts, tab switcher, find-in-page, share, clear-data actions, and a settings sidebar with an ad-blocking switch and a default search-engine picker (Google, DuckDuckGo, Bing, Brave Search, Startpage). The choice is remembered across launches. Blocked-request totals are not shown in the UI.
+- Chrome-style top toolbar only: home, address/search bar, new tab, tab-count box, and a settings button that opens the sidebar directly, with a hairline divider under it. No bottom navigation bar, no overflow popup menu. Back uses the system back button and gesture.
+- The toolbar hides while scrolling down and returns when scrolling up, near the top of a page, or when the address bar is focused. The page viewport and the bar move together, so pages no longer jitter or jump while the bar collapses.
+- Pull down at the top of a page to reload, with a floating refresh spinner; release past the threshold and the page reloads.
+- Home screen shows the Uniq mark and name plus shortcuts; the tab switcher lists open and incognito tabs.
+- Settings sidebar with an ad-blocking switch, a default search-engine picker (Google, DuckDuckGo, Bing, Brave Search, Startpage), a dark-mode choice (system, light, dark), incognito tabs that never reach history or the restored session, a history list with per-entry reopening and clearing, a downloads shortcut, and clear-browsing-data. Search engine and theme are remembered across launches. Blocked-request totals are not shown in the UI.
+- Downloads are handed to the Android DownloadManager and saved to the public Downloads folder, with a notification when finished.
+- Uniq launcher icon: gradient tile with a white U, adaptive on Android 8+ and legacy PNGs on older devices.
 - Open tabs and the active tab are saved on pause and restored on the next launch, so a restart does not lose your pages.
 - Brave `adblock-rust` 0.13.6, compiled as JNI libraries for `arm64-v8a` and `armeabi-v7a`.
 - Brave-maintained network filters and Brave resource data bundled for first-run use. No uBlock Origin engine or filter-list snapshots are included.
