@@ -31,7 +31,11 @@ import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.util.LruCache
 import android.view.Gravity
 import android.view.KeyEvent
@@ -1087,26 +1091,20 @@ class BrowserActivity : Activity() {
             hideSuggestions()
             return
         }
-        // Empty field: show recently visited and searched pages, like Chrome does.
+        // Chrome's empty state: recent search terms only, never history URLs.
         if (query.isEmpty()) {
             suggestToken++
-            renderSuggestions(recentSuggestions())
-            return
-        }
-        if (query.length < 2) {
-            hideSuggestions()
+            renderSuggestions(recentSuggestions(), "")
             return
         }
         val token = ++suggestToken
         val task = Runnable { fetchSuggestions(query, token) }
         suggestRunnable = task
-        suggestHandler.postDelayed(task, 180)
+        suggestHandler.postDelayed(task, 120)
     }
 
     private fun recentSuggestions(): List<SuggestItem> =
-        loadHistory().take(6).map {
-            SuggestItem(it.title.ifBlank { displayUrl(it.url) }, displayUrl(it.url), it.url)
-        }
+        loadRecentSearches().take(6).map { SuggestItem(it, null, null) }
 
     private fun historySuggestions(query: String, limit: Int): List<SuggestItem> {
         val needle = query.lowercase(Locale.ROOT)
@@ -1122,19 +1120,36 @@ class BrowserActivity : Activity() {
 
     private fun fetchSuggestions(query: String, token: Int) {
         thread(name = "uniq-suggestions") {
+            val asUrl = if (looksLikeUrl(query)) normalizeUrl(query) else null
+            // Chromium's history provider matches the URL and the page title, top three.
             val local = historySuggestions(query, 3)
             val remote = try {
                 querySuggestions(query)
             } catch (_: Throwable) {
                 emptyList()
             }
-            val seen = local.map { it.label.lowercase(Locale.ROOT) }.toMutableSet()
-            val items = local + remote
-                .filter { seen.add(it.lowercase(Locale.ROOT)) }
-                .map { SuggestItem(it, null, null) }
+            val seen = mutableSetOf<String>()
+            val items = mutableListOf<SuggestItem>()
+            // Chromium always ranks the typed text first with its default action.
+            if (asUrl != null) {
+                items.add(SuggestItem(asUrl, "Open site", asUrl))
+                seen.add(asUrl.lowercase(Locale.ROOT))
+            } else {
+                items.add(SuggestItem(query, "Search ${searchEngine.name}", null))
+                seen.add(query.lowercase(Locale.ROOT))
+            }
+            local.forEach { item ->
+                val key = (item.url ?: item.label).lowercase(Locale.ROOT)
+                if (seen.add(key)) items.add(item)
+            }
+            remote.forEach { suggestion ->
+                if (seen.add(suggestion.lowercase(Locale.ROOT))) {
+                    items.add(SuggestItem(suggestion, null, null))
+                }
+            }
             runOnUiThread {
                 if (token != suggestToken || !address.hasFocus()) return@runOnUiThread
-                renderSuggestions(items.take(6))
+                renderSuggestions(items.take(6), query)
             }
         }
     }
@@ -1172,7 +1187,7 @@ class BrowserActivity : Activity() {
         }
     }
 
-    private fun renderSuggestions(items: List<SuggestItem>) {
+    private fun renderSuggestions(items: List<SuggestItem>, query: String) {
         if (!::suggestPanel.isInitialized) return
         suggestPanel.removeAllViews()
         if (items.isEmpty()) {
@@ -1197,7 +1212,7 @@ class BrowserActivity : Activity() {
                 }
             }
             row.addView(TextView(this).apply {
-                text = item.label
+                text = highlightMatch(item.label, query)
                 textSize = 15f
                 setTextColor(fg)
                 setSingleLine(true)
@@ -1219,6 +1234,19 @@ class BrowserActivity : Activity() {
         suggestPanel.visibility = View.VISIBLE
         suggestPanel.alpha = 0f
         suggestPanel.animate().alpha(1f).setDuration(120).start()
+    }
+
+    // Chrome bolds (and tints) the part of a suggestion that matches what was typed.
+    private fun highlightMatch(text: String, query: String): CharSequence {
+        val needle = query.trim()
+        if (needle.isEmpty()) return text
+        val start = text.lowercase(Locale.ROOT).indexOf(needle.lowercase(Locale.ROOT))
+        if (start < 0) return text
+        val end = (start + needle.length).coerceAtMost(text.length)
+        val span = SpannableString(text)
+        span.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        span.setSpan(ForegroundColorSpan(accent), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        return span
     }
 
     private fun pickSuggestion(suggestion: String) {
@@ -1286,12 +1314,14 @@ class BrowserActivity : Activity() {
         val scrim = ensureSearchScrim()
         scrim.visibility = View.VISIBLE
         scrim.animate().alpha(1f).setDuration(170).start()
-        renderSuggestions(recentSuggestions())
+        renderSuggestions(recentSuggestions(), "")
         showKeyboard()
     }
 
     private fun exitSearchMode() {
         hideSuggestions()
+        // Closing the search bar closes the keyboard with it.
+        hideKeyboard()
         if (!searchMode) return
         searchMode = false
         setToolbarControlsVisible(true)
@@ -1339,16 +1369,63 @@ class BrowserActivity : Activity() {
         val raw = address.text.toString().trim()
         if (raw.isEmpty()) return
         val target = resolveAddress(raw)
-        (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
-            ?.hideSoftInputFromWindow(address.windowToken, 0)
+        // Only typed queries are remembered for the empty-state list, never page URLs.
+        if (!looksLikeUrl(raw)) recordSearch(raw)
+        hideKeyboard()
         address.clearFocus()
         navigate(target)
     }
 
-    private fun resolveAddress(raw: String): String {
-        if (raw.startsWith("https://", true) || raw.startsWith("http://", true)) return raw
-        if (!raw.contains(' ') && raw.contains('.') && !raw.startsWith(".")) return "https://$raw"
-        return searchEngine.query + Uri.encode(raw)
+    private fun looksLikeUrl(raw: String): Boolean {
+        val value = raw.trim()
+        if (value.startsWith("https://", true) || value.startsWith("http://", true)) return true
+        return value.isNotEmpty() && !value.contains(' ') && value.contains('.') &&
+            !value.startsWith(".")
+    }
+
+    private fun normalizeUrl(raw: String): String {
+        val value = raw.trim()
+        return if (value.startsWith("http://", true) || value.startsWith("https://", true)) {
+            value
+        } else {
+            "https://$value"
+        }
+    }
+
+    private fun resolveAddress(raw: String): String =
+        if (looksLikeUrl(raw)) normalizeUrl(raw) else searchEngine.query + Uri.encode(raw)
+
+    private fun hideKeyboard() {
+        if (!::address.isInitialized) return
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+            ?.hideSoftInputFromWindow(address.windowToken, 0)
+    }
+
+    private fun loadRecentSearches(): List<String> {
+        val raw = prefs.getString(KEY_RECENT_SEARCHES, null) ?: return emptyList()
+        return try {
+            val array = JSONArray(raw)
+            val list = mutableListOf<String>()
+            for (index in 0 until array.length()) {
+                val value = array.optString(index).trim()
+                if (value.isNotEmpty()) list.add(value)
+            }
+            list
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun recordSearch(query: String) {
+        val value = query.trim()
+        if (value.isEmpty()) return
+        val searches = loadRecentSearches()
+            .filterNot { it.equals(value, ignoreCase = true) }
+            .toMutableList()
+        searches.add(0, value)
+        val array = JSONArray()
+        searches.take(RECENT_SEARCH_LIMIT).forEach { array.put(it) }
+        prefs.edit().putString(KEY_RECENT_SEARCHES, array.toString()).apply()
     }
 
     private fun navigate(url: String) {
@@ -2827,6 +2904,7 @@ class BrowserActivity : Activity() {
                 CookieManager.getInstance().removeAllCookies(null)
                 CookieManager.getInstance().flush()
                 clearHistory()
+                prefs.edit().remove(KEY_RECENT_SEARCHES).apply()
                 Toast.makeText(this, "Browsing data cleared", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancel", null).show()
@@ -3394,6 +3472,8 @@ class BrowserActivity : Activity() {
         const val KEY_SHORTCUTS = "shortcuts"
         const val KEY_DOWNLOADS = "download_ids"
         const val KEY_USERSCRIPTS = "userscripts"
+        const val KEY_RECENT_SEARCHES = "recent_searches"
+        const val RECENT_SEARCH_LIMIT = 10
         const val HISTORY_LIMIT = 300
         const val THEME_SYSTEM = 0
         const val THEME_LIGHT = 1
