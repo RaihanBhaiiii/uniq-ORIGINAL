@@ -14,7 +14,7 @@ import android.os.PowerManager
 
 /**
  * Keeps playback alive while Uniq is in the background or the screen is locked.
- * The WebView owns the actual audio; this service holds a partial wake lock and a
+ * GeckoView owns the actual audio; this service holds a partial wake lock and a
  * low-importance ongoing notification so Android does not freeze or reclaim the app.
  */
 class PlaybackService : Service() {

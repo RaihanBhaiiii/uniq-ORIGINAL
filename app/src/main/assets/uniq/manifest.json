@@ -1,0 +1,30 @@
+{
+  "manifest_version": 2,
+  "name": "Uniq Browser Integration",
+  "version": "1.0.0",
+  "description": "Native integration and network protection for Uniq Browser.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "uniq-browser@uniqbrowser.app"
+    }
+  },
+  "permissions": [
+    "geckoViewAddons",
+    "nativeMessaging",
+    "nativeMessagingFromContent",
+    "webRequest",
+    "webRequestBlocking",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}
