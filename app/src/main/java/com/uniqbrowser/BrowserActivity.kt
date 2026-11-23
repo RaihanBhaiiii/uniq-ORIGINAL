@@ -5,11 +5,14 @@ import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
+import android.app.PendingIntent
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
 import android.content.res.Configuration
 import android.database.Cursor
 import android.graphics.Bitmap
@@ -21,6 +24,7 @@ import android.graphics.Paint
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -189,6 +193,10 @@ class BrowserActivity : Activity() {
 
     private var searchMode = false
     private var syncingAddress = false
+    // Launched from a pinned "Add to Home screen" shortcut: page only, no browser UI.
+    private val standaloneMode by lazy {
+        intent?.getBooleanExtra(EXTRA_STANDALONE, false) == true
+    }
     private var desktopSite = false
     private lateinit var contentArea: FrameLayout
     private lateinit var toolbarRow: LinearLayout
@@ -243,7 +251,20 @@ class BrowserActivity : Activity() {
         )
         buildBrowserUi()
         val startUrl = intent?.data?.toString()
-        if (startUrl.isNullOrBlank()) restoreSession()
+        if (standaloneMode && startUrl.isNullOrBlank()) {
+            finish()
+            return
+        }
+        if (standaloneMode) {
+            // Show the site name in the recents card instead of the browser name.
+            intent?.getStringExtra(EXTRA_STANDALONE_NAME)?.takeIf { it.isNotBlank() }?.let { label ->
+                try {
+                    setTaskDescription(android.app.ActivityManager.TaskDescription(label))
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (startUrl.isNullOrBlank() && !standaloneMode) restoreSession()
         if (tabs.isEmpty()) addTab() else renderActiveTab()
         if (!startUrl.isNullOrBlank()) pendingUrl = startUrl
         startBlocker()
@@ -405,6 +426,13 @@ class BrowserActivity : Activity() {
             topBar.translationY = 0f
             (suggestPanel.layoutParams as? FrameLayout.LayoutParams)?.topMargin = topBarHeight
             suggestPanel.requestLayout()
+            if (standaloneMode) {
+                // Installed site: show the page only, with no browser chrome.
+                topBar.visibility = View.GONE
+                topBarHeight = 0
+                pageArea.setPadding(0, 0, 0, 0)
+                suggestPanel.visibility = View.GONE
+            }
         }
         // Chrome-style search mode: the omnibox expands, the page dims, and the
         // suggestions list (recent sites first) slides in above the keyboard.
@@ -480,9 +508,11 @@ class BrowserActivity : Activity() {
             progress.progress = 0
         }
         if (web == null || tab.url.isBlank()) {
-            pageArea.addView(buildHomePanel(), FrameLayout.LayoutParams(-1, -1))
-            address.setText("")
-            showToolbar()
+            if (!standaloneMode) {
+                pageArea.addView(buildHomePanel(), FrameLayout.LayoutParams(-1, -1))
+                address.setText("")
+                showToolbar()
+            }
         } else {
             pageArea.addView(web, FrameLayout.LayoutParams(-1, -1))
             syncAddress(tab.url)
@@ -1883,6 +1913,10 @@ class BrowserActivity : Activity() {
         body.addView(themeRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
         body.addView(sectionLabel("BROWSER"))
+        body.addView(settingsRow("Add to Home screen", "Install this site as an app icon") {
+            dismissSidebar(overlay, panel)
+            promptAddToHome()
+        })
         body.addView(settingsRow("New incognito tab", "Nothing is saved to history") {
             dismissSidebar(overlay, panel)
             addTab(incognito = true)
@@ -2881,6 +2915,97 @@ class BrowserActivity : Activity() {
         return row
     }
 
+    private fun promptAddToHome() {
+        val tab = tabs.getOrNull(activeTab) ?: return
+        val url = tab.url
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            Toast.makeText(this, "Open a website first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val host = Uri.parse(url).host?.removePrefix("www.") ?: url
+        val suggested = tab.title.takeIf { it.isNotBlank() && it != url && it != host } ?: host
+        val input = EditText(this).apply {
+            setText(suggested)
+            setSelection(suggested.length)
+            setHintTextColor(muted)
+            setTextColor(fg)
+            textSize = 16f
+            isSingleLine = true
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Add to Home screen")
+            .setMessage("Choose a name for this shortcut.")
+            .setView(input)
+            .setPositiveButton("Add") { _, _ ->
+                val name = input.text.toString().trim().ifBlank { host }
+                pinSiteShortcut(name, url)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun pinSiteShortcut(name: String, url: String) {
+        val host = Uri.parse(url).host
+        thread(name = "uniq-pin-shortcut") {
+            val cached = faviconCache.get(url)
+            val bitmap = cached ?: host?.let { fetchFavicon(it) } ?: appIconBitmap()
+            runOnUiThread {
+                if (bitmap != null) faviconCache.put(url, bitmap)
+                placeSiteShortcut(name, url, bitmap)
+            }
+        }
+    }
+
+    private fun placeSiteShortcut(name: String, url: String, icon: Bitmap?) {
+        val launch = Intent(this, BrowserActivity::class.java).apply {
+            action = Intent.ACTION_VIEW
+            data = Uri.parse(url)
+            putExtra(EXTRA_STANDALONE, true)
+            putExtra(EXTRA_STANDALONE_NAME, name)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+        }
+        if (Build.VERSION.SDK_INT >= 26) {
+            val manager = getSystemService(ShortcutManager::class.java)
+            if (manager == null || !manager.isRequestPinShortcutSupported) {
+                Toast.makeText(this, "This launcher can't pin shortcuts", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val shortcut = ShortcutInfo.Builder(this, "site-" + System.currentTimeMillis())
+                .setShortLabel(name)
+                .setLongLabel(name)
+                .setIntent(launch)
+                .apply { icon?.let { setIcon(Icon.createWithBitmap(it)) } }
+                .build()
+            val callback = PendingIntent.getBroadcast(
+                this,
+                0,
+                Intent(ACTION_SHORTCUT_PINNED).setPackage(packageName),
+                PendingIntent.FLAG_IMMUTABLE
+            )
+            manager.requestPinShortcut(shortcut, callback.intentSender)
+        } else {
+            val install = Intent(LEGACY_INSTALL_SHORTCUT).apply {
+                putExtra(Intent.EXTRA_SHORTCUT_NAME, name)
+                putExtra(Intent.EXTRA_SHORTCUT_INTENT, launch)
+                icon?.let { putExtra(Intent.EXTRA_SHORTCUT_ICON, it) }
+                putExtra("duplicate", false)
+            }
+            try {
+                sendBroadcast(install)
+                Toast.makeText(this, "Added to Home screen", Toast.LENGTH_SHORT).show()
+            } catch (_: Throwable) {
+                Toast.makeText(this, "This launcher can't add shortcuts", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun appIconBitmap(): Bitmap? = try {
+        BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher)
+    } catch (_: Throwable) {
+        null
+    }
+
     private fun showAbout() {
         val version = try {
             packageManager.getPackageInfo(packageName, 0).versionName
@@ -2945,6 +3070,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun restoreSession() {
+        if (standaloneMode) return
         val raw = prefs.getString(KEY_TABS, null) ?: return
         val restored = mutableListOf<BrowserTab>()
         try {
@@ -2965,7 +3091,7 @@ class BrowserActivity : Activity() {
     }
 
     override fun onPause() {
-        saveSession()
+        if (!standaloneMode) saveSession()
         super.onPause()
     }
 
@@ -3363,7 +3489,7 @@ class BrowserActivity : Activity() {
         } catch (_: Throwable) {
         }
         if (::topBar.isInitialized) {
-            topBar.visibility = View.VISIBLE
+            topBar.visibility = if (standaloneMode) View.GONE else View.VISIBLE
             topBar.translationY = 0f
             toolbarHidden = false
             hideAccum = 0
@@ -3428,6 +3554,11 @@ class BrowserActivity : Activity() {
             exitFullscreen()
             return
         }
+        if (standaloneMode) {
+            val web = tabs.getOrNull(activeTab)?.webView
+            if (web?.canGoBack() == true) web.goBack() else finish()
+            return
+        }
         if (searchMode) {
             address.clearFocus()
             hideSuggestions()
@@ -3447,7 +3578,7 @@ class BrowserActivity : Activity() {
     }
 
     override fun onDestroy() {
-        saveSession()
+        if (!standaloneMode) saveSession()
         playbackActive = false
         try {
             stopService(Intent(this, PlaybackService::class.java))
@@ -3474,6 +3605,10 @@ class BrowserActivity : Activity() {
         const val KEY_USERSCRIPTS = "userscripts"
         const val KEY_RECENT_SEARCHES = "recent_searches"
         const val RECENT_SEARCH_LIMIT = 10
+        const val EXTRA_STANDALONE = "com.uniqbrowser.extra.STANDALONE"
+        const val EXTRA_STANDALONE_NAME = "com.uniqbrowser.extra.STANDALONE_NAME"
+        const val ACTION_SHORTCUT_PINNED = "com.uniqbrowser.action.SHORTCUT_PINNED"
+        const val LEGACY_INSTALL_SHORTCUT = "com.android.launcher.action.INSTALL_SHORTCUT"
         const val HISTORY_LIMIT = 300
         const val THEME_SYSTEM = 0
         const val THEME_LIGHT = 1
