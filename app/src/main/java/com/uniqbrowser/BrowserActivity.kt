@@ -1,6 +1,5 @@
 package com.uniqbrowser
 
-import android.animation.LayoutTransition
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
@@ -204,6 +203,9 @@ class BrowserActivity : Activity() {
     private var newTabButton: View? = null
     private var moreButton: View? = null
     private var searchScrim: View? = null
+    private var toolbarControlsAnimator: ValueAnimator? = null
+    private var suggestList: LinearLayout? = null
+    private val suggestRows = mutableListOf<LinearLayout>()
 
     // WebView's stock UA carries legacy tokens ("Version/4.0", "; wv") and an old Chrome
     // number, which makes Google serve its ancient basic-HTML results page. Report a plain
@@ -311,17 +313,6 @@ class BrowserActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(2), dp(6), dp(2), dp(6))
-            // Animates the omnibox growing to full width when search mode starts.
-            layoutTransition = LayoutTransition().apply {
-                setDuration(190L)
-                val ease = DecelerateInterpolator()
-                setInterpolator(LayoutTransition.CHANGING, ease)
-                setInterpolator(LayoutTransition.CHANGE_APPEARING, ease)
-                setInterpolator(LayoutTransition.CHANGE_DISAPPEARING, ease)
-                enableTransitionType(LayoutTransition.CHANGING)
-                enableTransitionType(LayoutTransition.CHANGE_APPEARING)
-                enableTransitionType(LayoutTransition.CHANGE_DISAPPEARING)
-            }
         }
         toolbarRow = toolbar
         val home = iconButton(R.drawable.ic_home) { showHome() }
@@ -1219,51 +1210,86 @@ class BrowserActivity : Activity() {
 
     private fun renderSuggestions(items: List<SuggestItem>, query: String) {
         if (!::suggestPanel.isInitialized) return
-        suggestPanel.removeAllViews()
         if (items.isEmpty()) {
             suggestPanel.visibility = View.GONE
             return
         }
-        items.forEach { item ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(18), dp(9), dp(18), dp(9))
-                isClickable = true
-                isFocusable = false
-                foreground = selectableForeground()
-                setOnClickListener {
-                    val target = item.url
-                    if (target != null) {
-                        address.clearFocus()
-                        navigate(target)
-                    } else {
-                        pickSuggestion(item.label)
-                    }
+        val list = ensureSuggestList()
+        // Reuse the existing rows and only rewrite their text, so new suggestions
+        // replace the old ones without rebuilding or re-fading the whole panel.
+        while (suggestRows.size < items.size) {
+            val row = buildSuggestionRow()
+            suggestRows.add(row)
+            list.addView(row, LinearLayout.LayoutParams(-1, -2))
+        }
+        items.forEachIndexed { index, item ->
+            val row = suggestRows[index]
+            val primary = row.getChildAt(0) as TextView
+            val secondary = row.getChildAt(1) as TextView
+            primary.text = highlightMatch(item.label, query)
+            val detail = item.detail
+            if (!detail.isNullOrBlank() && detail != item.label) {
+                secondary.text = detail
+                secondary.visibility = View.VISIBLE
+            } else {
+                secondary.visibility = View.GONE
+            }
+            row.setOnClickListener {
+                val target = item.url
+                if (target != null) {
+                    address.clearFocus()
+                    navigate(target)
+                } else {
+                    pickSuggestion(item.label)
                 }
             }
-            row.addView(TextView(this).apply {
-                text = highlightMatch(item.label, query)
-                textSize = 15f
-                setTextColor(fg)
-                setSingleLine(true)
-                ellipsize = TextUtils.TruncateAt.END
-            }, LinearLayout.LayoutParams(-1, -2))
-            if (!item.detail.isNullOrBlank() && item.detail != item.label) {
-                row.addView(TextView(this).apply {
-                    text = item.detail
-                    textSize = 12f
-                    setTextColor(muted)
-                    setSingleLine(true)
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding(0, dp(2), 0, 0)
-                }, LinearLayout.LayoutParams(-1, -2))
-            }
-            suggestPanel.addView(row, LinearLayout.LayoutParams(-1, -2))
+            row.visibility = View.VISIBLE
         }
-        suggestPanel.addView(View(this).apply { setBackgroundColor(divider) }, LinearLayout.LayoutParams(-1, 1))
-        suggestPanel.visibility = View.VISIBLE
-        suggestPanel.alpha = 0f
-        suggestPanel.animate().alpha(1f).setDuration(120).start()
+        for (index in items.size until suggestRows.size) {
+            suggestRows[index].visibility = View.GONE
+        }
+        if (suggestPanel.visibility != View.VISIBLE) {
+            suggestPanel.visibility = View.VISIBLE
+            suggestPanel.alpha = 0f
+            suggestPanel.animate().alpha(1f).setDuration(120).start()
+        }
+    }
+
+    private fun ensureSuggestList(): LinearLayout {
+        suggestList?.let { return it }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        suggestPanel.addView(list, LinearLayout.LayoutParams(-1, -2))
+        suggestPanel.addView(
+            View(this).apply { setBackgroundColor(divider) },
+            LinearLayout.LayoutParams(-1, 1)
+        )
+        suggestList = list
+        return list
+    }
+
+    private fun buildSuggestionRow(): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(9), dp(18), dp(9))
+            isClickable = true
+            isFocusable = false
+            foreground = selectableForeground()
+        }
+        row.addView(TextView(this).apply {
+            textSize = 15f
+            setTextColor(fg)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(-1, -2))
+        row.addView(TextView(this).apply {
+            textSize = 12f
+            setTextColor(muted)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
+            visibility = View.GONE
+        }, LinearLayout.LayoutParams(-1, -2))
+        return row
     }
 
     // Chrome bolds (and tints) the part of a suggestion that matches what was typed.
@@ -1365,19 +1391,63 @@ class BrowserActivity : Activity() {
         syncAddress(tab.url)
     }
 
+    // One animator drives every control so the bar expands/collapses in a single pass.
+    // No layout transitions here: they re-animate the whole row on each visibility change.
     private fun setToolbarControlsVisible(visible: Boolean) {
         if (!::toolbarRow.isInitialized) return
-        listOfNotNull(homeButton, newTabButton, tabsButton, moreButton).forEach { view ->
-            view.animate().cancel()
-            if (visible) {
-                view.visibility = View.VISIBLE
-                view.alpha = 0f
-                view.animate().alpha(1f).setDuration(170).start()
-            } else {
-                view.animate().alpha(0f).setDuration(110).withEndAction {
-                    if (searchMode) view.visibility = View.GONE
-                }.start()
+        val controls = listOfNotNull(homeButton, newTabButton, tabsButton, moreButton)
+        if (controls.isEmpty()) return
+        val bases = controls.map { view ->
+            val width = when (view) {
+                homeButton -> dp(42)
+                newTabButton -> dp(44)
+                tabsButton -> dp(36)
+                moreButton -> dp(40)
+                else -> (view.layoutParams as? LinearLayout.LayoutParams)?.width ?: dp(40)
             }
+            view to width
+        }
+        toolbarControlsAnimator?.cancel()
+        controls.forEach { it.visibility = View.VISIBLE }
+        bases.forEach { (view, baseWidth) ->
+            (view.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
+                params.width = if (visible) 0 else baseWidth
+                view.layoutParams = params
+            }
+            view.alpha = if (visible) 0f else 1f
+            view.isClickable = !visible
+        }
+        toolbarControlsAnimator = ValueAnimator.ofFloat(
+            if (visible) 0f else 1f,
+            if (visible) 1f else 0f
+        ).apply {
+            duration = 200L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { animator ->
+                val scale = animator.animatedValue as Float
+                bases.forEach { (view, baseWidth) ->
+                    (view.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
+                        params.width = (baseWidth * scale).toInt()
+                        view.layoutParams = params
+                    }
+                    view.alpha = scale
+                    view.isClickable = scale > 0.5f
+                }
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    bases.forEach { (view, baseWidth) ->
+                        (view.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
+                            params.width = if (visible) baseWidth else 0
+                            view.layoutParams = params
+                        }
+                        view.alpha = if (visible) 1f else 0f
+                        view.visibility = if (visible) View.VISIBLE else View.GONE
+                        view.isClickable = visible
+                    }
+                }
+            })
+            start()
         }
     }
 
