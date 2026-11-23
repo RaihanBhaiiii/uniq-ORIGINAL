@@ -289,7 +289,10 @@ class BrowserActivity : Activity() {
             // Animates the omnibox growing to full width when search mode starts.
             layoutTransition = LayoutTransition().apply {
                 setDuration(190L)
-                setInterpolator(DecelerateInterpolator())
+                val ease = DecelerateInterpolator()
+                setInterpolator(LayoutTransition.CHANGING, ease)
+                setInterpolator(LayoutTransition.CHANGE_APPEARING, ease)
+                setInterpolator(LayoutTransition.CHANGE_DISAPPEARING, ease)
                 enableTransitionType(LayoutTransition.CHANGING)
                 enableTransitionType(LayoutTransition.CHANGE_APPEARING)
                 enableTransitionType(LayoutTransition.CHANGE_DISAPPEARING)
