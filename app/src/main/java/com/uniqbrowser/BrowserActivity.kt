@@ -195,7 +195,6 @@ class BrowserActivity : Activity() {
     private var activityResumed = false
     private var geckoRuntime: GeckoRuntime? = null
     private var adblockExtension: WebExtension? = null
-    private val browserUserAgent: String by lazy { GeckoSession.getDefaultUserAgent() }
     private lateinit var contentArea: FrameLayout
     private lateinit var toolbarRow: LinearLayout
     private var homeButton: View? = null
@@ -442,29 +441,25 @@ class BrowserActivity : Activity() {
             "resource://android/assets/uniq/",
             GECKO_EXTENSION_ID
         ).accept({ extension ->
-            if (extension == null) {
-                onBlockerFailed()
-            } else {
-                adblockExtension = extension
-                extensionFiltersReady = sharedExtensionFiltersReady
-                extension.setMessageDelegate(
-                    object : WebExtension.MessageDelegate {
-                        override fun onMessage(
-                            nativeApp: String,
-                            message: Any,
-                            sender: WebExtension.MessageSender
-                        ): GeckoResult<Any>? = handleExtensionMessage(
-                            tabs.getOrNull(activeTab) ?: BrowserTab(),
-                            message
-                        )
-                    },
-                    NATIVE_APP
-                )
-                runtime.webExtensionController.setAllowedInPrivateBrowsing(extension, true).accept({
-                    geckoReady = true
-                    finishGeckoStartupIfReady()
-                }, { onBlockerFailed() })
-            }
+            adblockExtension = extension
+            extensionFiltersReady = sharedExtensionFiltersReady
+            extension.setMessageDelegate(
+                object : WebExtension.MessageDelegate {
+                    override fun onMessage(
+                        nativeApp: String,
+                        message: Any,
+                        sender: WebExtension.MessageSender
+                    ): GeckoResult<Any>? = handleExtensionMessage(
+                        tabs.getOrNull(activeTab) ?: BrowserTab(),
+                        message
+                    )
+                },
+                NATIVE_APP
+            )
+            runtime.webExtensionController.setAllowedInPrivateBrowsing(extension, true).accept({
+                geckoReady = true
+                finishGeckoStartupIfReady()
+            }, { onBlockerFailed() })
         }, { onBlockerFailed() })
     }
 
