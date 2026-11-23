@@ -1,6 +1,6 @@
 # Uniq Browser
 
-A lightweight native Kotlin Android browser using the Android System WebView and Brave's Rust adblock engine. The interface is a clean-room Chrome-style layout built from Android platform views: one top toolbar with a home button, pill-shaped address bar, new-tab button, tab count, and a settings button, a toolbar that slides away while scrolling, pull-to-refresh, a tab switcher, and a settings sidebar. The app is branded Uniq, with a gradient launcher icon and an "Uniq" home screen.
+A fast, private Android browser with built-in ad and tracker blocking. The interface is a clean-room Chrome-style layout: one top toolbar with a home button, pill-shaped address bar, new-tab button, tab count, and a settings button, a toolbar that slides away while scrolling, pull-to-refresh, a tab switcher, and a settings sidebar. The app is branded Uniq, with a gradient launcher icon and an "Uniq" home screen.
 
 ## What is included
 
@@ -13,9 +13,9 @@ A lightweight native Kotlin Android browser using the Android System WebView and
 - Downloads are handed to the Android DownloadManager and saved to the public Downloads folder, with a notification when finished.
 - Uniq launcher icon: gradient tile with a white U, adaptive on Android 8+ and legacy PNGs on older devices.
 - Open tabs and the active tab are saved on pause and restored on the next launch, so a restart does not lose your pages.
-- Brave `adblock-rust` 0.13.6, compiled as JNI libraries for `arm64-v8a` and `armeabi-v7a`.
-- Brave-maintained network filters and Brave resource data bundled for first-run use. No uBlock Origin engine or filter-list snapshots are included.
-- WebView request interception backed by the Rust engine, domain-specific cosmetic CSS, and scriptlet injection. Document-start injection is used when the installed Android System WebView supports it, plus an after-load pass on every main-frame navigation, so cosmetic rules and scriptlets follow in-site link navigation to new hosts.
+- A native filtering engine compiled as JNI libraries for `arm64-v8a` and `armeabi-v7a`.
+- Bundled network filter lists and resource data for first-run use.
+- Request interception with domain-specific cosmetic CSS and scriptlet injection, plus an after-load pass on every main-frame navigation, so rules follow in-site link navigation to new hosts.
 - Extra hardening on top of the filter lists: generic ad-slot and ad-frame hiding, a gesture-aware `window.open` guard that drops popups the page opens without a recent user tap, and scriptlets that run once per document.
 - GitHub Actions builds and signs a minified release APK with a fresh temporary key, then publishes it as a private GitHub Release asset on main-branch pushes and manual runs. Pull-request runs do not publish APKs.
 - The same run publishes a GitHub Pages download page ([`site/index.html`](site/index.html)) with the newest signed APK at `uniq-browser.apk`, a build number/commit/size line, and install instructions.
@@ -37,6 +37,6 @@ The APK is produced at `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## Important limits
 
-Android WebView does not expose the full network-request metadata available to a browser extension. Unavailable resource types are inferred from `Sec-Fetch-Dest` and `Accept` headers, so some type-specific filter rules may not match as precisely as in Brave Browser. WebView callbacks also do not cover every browser-internal or non-HTTP mechanism. Filter data is a pinned bundled snapshot and needs a future updater/release to refresh; this first build does not silently claim live list updates. The release APK uses a temporary key generated for that CI run, not a Play Store key. Because the key changes on each run and is discarded afterward, a later build cannot update an existing installation; uninstall the old APK before installing a new one. Upgrade-compatible distribution requires a persistent signing key stored securely in CI.
+The platform web view does not expose the full network-request metadata available to a browser extension. Unavailable resource types are inferred from `Sec-Fetch-Dest` and `Accept` headers, so some type-specific filter rules may be less precise. Platform callbacks also do not cover every browser-internal or non-HTTP mechanism. Filter data is a pinned bundled snapshot and needs a future updater/release to refresh; this first build does not silently claim live list updates. The release APK uses a temporary key generated for that CI run, not a Play Store key. Because the key changes on each run and is discarded afterward, a later build cannot update an existing installation; uninstall the old APK before installing a new one. Upgrade-compatible distribution requires a persistent signing key stored securely in CI.
 
 See [technical notes](docs/TECHNICAL_NOTES.md), [filter-list attribution](docs/FILTER-LISTS.md), and [third-party notices](THIRD_PARTY_NOTICES.md).

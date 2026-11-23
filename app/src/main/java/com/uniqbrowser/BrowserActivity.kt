@@ -1,5 +1,6 @@
 package com.uniqbrowser
 
+import android.animation.LayoutTransition
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
@@ -182,6 +183,16 @@ class BrowserActivity : Activity() {
     private var suggestRunnable: Runnable? = null
     private var suggestToken = 0
 
+    private var searchMode = false
+    private var syncingAddress = false
+    private var desktopSite = false
+    private lateinit var contentArea: FrameLayout
+    private lateinit var toolbarRow: LinearLayout
+    private var homeButton: View? = null
+    private var newTabButton: View? = null
+    private var moreButton: View? = null
+    private var searchScrim: View? = null
+
     // WebView's stock UA carries legacy tokens ("Version/4.0", "; wv") and an old Chrome
     // number, which makes Google serve its ancient basic-HTML results page. Report a plain
     // modern mobile Chrome UA built from the real engine version instead.
@@ -206,6 +217,14 @@ class BrowserActivity : Activity() {
         }
     }
 
+    // Desktop site mode reports a desktop Chrome UA and uses a wide viewport, so sites
+    // serve their full layout instead of the mobile one.
+    private val desktopUserAgent: String by lazy {
+        val chrome = Regex("Chrome/(\\d+)").find(browserUserAgent)?.groupValues?.get(1) ?: "119"
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/$chrome.0.0.0 Safari/537.36"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         loadPreferences()
         setTheme(
@@ -214,7 +233,10 @@ class BrowserActivity : Activity() {
         )
         super.onCreate(savedInstanceState)
         applySystemBars()
-        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        window.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+        )
         buildBrowserUi()
         val startUrl = intent?.data?.toString()
         if (startUrl.isNullOrBlank()) restoreSession()
@@ -246,6 +268,7 @@ class BrowserActivity : Activity() {
     private fun buildBrowserUi() {
         root = FrameLayout(this).apply { setBackgroundColor(bg) }
         val content = FrameLayout(this).apply { setBackgroundColor(bg) }
+        contentArea = content
 
         pageArea = FrameLayout(this).apply {
             setBackgroundColor(bg)
@@ -263,8 +286,19 @@ class BrowserActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(2), dp(6), dp(2), dp(6))
+            // Animates the omnibox growing to full width when search mode starts.
+            layoutTransition = LayoutTransition().apply {
+                setDuration(190L)
+                setInterpolator(DecelerateInterpolator())
+                enableTransitionType(LayoutTransition.CHANGING)
+                enableTransitionType(LayoutTransition.CHANGE_APPEARING)
+                enableTransitionType(LayoutTransition.CHANGE_DISAPPEARING)
+            }
         }
-        toolbar.addView(iconButton(R.drawable.ic_home) { showHome() }, LinearLayout.LayoutParams(dp(42), dp(44)))
+        toolbarRow = toolbar
+        val home = iconButton(R.drawable.ic_home) { showHome() }
+        homeButton = home
+        toolbar.addView(home, LinearLayout.LayoutParams(dp(42), dp(44)))
 
         address = EditText(this).apply {
             hint = "Search or type URL"
@@ -291,7 +325,9 @@ class BrowserActivity : Activity() {
             rightMargin = dp(4)
         })
 
-        toolbar.addView(iconButton(R.drawable.ic_add) { addTab() }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        val newTab = iconButton(R.drawable.ic_add) { addTab() }
+        newTabButton = newTab
+        toolbar.addView(newTab, LinearLayout.LayoutParams(dp(44), dp(44)))
 
         tabsButton = TextView(this).apply {
             text = "1"
@@ -306,7 +342,9 @@ class BrowserActivity : Activity() {
         }
         toolbar.addView(tabsButton, LinearLayout.LayoutParams(dp(36), dp(29)).apply { rightMargin = dp(2) })
 
-        toolbar.addView(iconButton(R.drawable.ic_more_vert) { showSidebar() }, LinearLayout.LayoutParams(dp(40), dp(44)))
+        val more = iconButton(R.drawable.ic_more_vert) { showSidebar() }
+        moreButton = more
+        toolbar.addView(more, LinearLayout.LayoutParams(dp(40), dp(44)))
         topBar.addView(toolbar, LinearLayout.LayoutParams(-1, -2))
 
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -346,6 +384,14 @@ class BrowserActivity : Activity() {
 
         setContentView(root)
 
+        // Keep the keyboard down on launch: the omnibox must not take focus until the
+        // user taps the search bar.
+        address.clearFocus()
+        root.isFocusableInTouchMode = true
+        root.requestFocus()
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+            ?.hideSoftInputFromWindow(root.windowToken, 0)
+
         topBar.post {
             topBarHeight = topBar.height
             pageArea.setPadding(0, topBarHeight, 0, 0)
@@ -353,13 +399,16 @@ class BrowserActivity : Activity() {
             (suggestPanel.layoutParams as? FrameLayout.LayoutParams)?.topMargin = topBarHeight
             suggestPanel.requestLayout()
         }
+        // Chrome-style search mode: the omnibox expands, the page dims, and the
+        // suggestions list (recent sites first) slides in above the keyboard.
         address.setOnFocusChangeListener { _, hasFocus ->
-            if (hasFocus) showToolbar() else hideSuggestions()
+            if (hasFocus) enterSearchMode() else exitSearchMode()
         }
         address.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(text: Editable?) {
+                if (syncingAddress) return
                 updateSuggestions(text?.toString().orEmpty())
             }
         })
@@ -429,7 +478,7 @@ class BrowserActivity : Activity() {
             showToolbar()
         } else {
             pageArea.addView(web, FrameLayout.LayoutParams(-1, -1))
-            address.setText(tab.url)
+            syncAddress(tab.url)
         }
         updateTabsButton()
     }
@@ -480,7 +529,7 @@ class BrowserActivity : Activity() {
             })
             card.addView(TextView(this).apply {
                 text = if (blockerError) "Browsing stays paused until the filter engine is ready."
-                else "Loading the bundled Brave filter lists."
+                else "Preparing ad and tracker filters."
                 textSize = 13f
                 setTextColor(muted)
                 setPadding(0, dp(6), 0, 0)
@@ -538,7 +587,7 @@ class BrowserActivity : Activity() {
                 setBackgroundColor(Color.WHITE)
             }
             settings.javaScriptEnabled = true
-            settings.userAgentString = browserUserAgent
+            applyDesktopSiteMode(this)
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
             settings.allowContentAccess = false
@@ -575,7 +624,7 @@ class BrowserActivity : Activity() {
                     }
                     if (!blocked) return null
                     return WebResourceResponse(
-                        "text/plain", "UTF-8", 403, "Blocked by Brave protection",
+                        "text/plain", "UTF-8",                         403, "Blocked",
                         mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(ByteArray(0))
                     )
                 }
@@ -603,7 +652,7 @@ class BrowserActivity : Activity() {
                         tab.url = url
                         tab.title = Uri.parse(url).host ?: url
                         if (tabs.getOrNull(activeTab) === tab) {
-                            address.setText(url)
+                            syncAddress(url)
                             pageImmersive = false
                             showToolbar()
                             this@BrowserActivity.progress.visibility = View.VISIBLE
@@ -650,6 +699,35 @@ class BrowserActivity : Activity() {
                 startDownload(url, userAgent, contentDisposition, mimeType)
             }
         }.also { tab.webView = it }
+    }
+
+    private fun applyDesktopSiteMode(web: WebView) {
+        val settings = web.settings
+        settings.setSupportZoom(true)
+        settings.displayZoomControls = false
+        if (desktopSite) {
+            settings.userAgentString = desktopUserAgent
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.builtInZoomControls = true
+        } else {
+            settings.userAgentString = browserUserAgent
+            settings.useWideViewPort = false
+            settings.loadWithOverviewMode = false
+            settings.builtInZoomControls = false
+        }
+    }
+
+    private fun setDesktopSite(enabled: Boolean) {
+        desktopSite = enabled
+        prefs.edit().putBoolean(KEY_DESKTOP, enabled).apply()
+        tabs.forEach { tab -> tab.webView?.let { applyDesktopSiteMode(it) } }
+        tabs.getOrNull(activeTab)?.takeIf { it.url.isNotBlank() }?.webView?.reload()
+        Toast.makeText(
+            this,
+            if (enabled) "Desktop site on" else "Desktop site off",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun startDownload(
@@ -996,30 +1074,64 @@ class BrowserActivity : Activity() {
         }
     }
 
+    private data class SuggestItem(val label: String, val detail: String?, val url: String?)
+
     private fun updateSuggestions(raw: String) {
         suggestRunnable?.let { suggestHandler.removeCallbacks(it) }
         suggestRunnable = null
         val query = raw.trim()
-        if (!::address.isInitialized || !address.hasFocus() || query.length < 2) {
+        if (!::address.isInitialized || !address.hasFocus() || !searchMode) {
+            hideSuggestions()
+            return
+        }
+        // Empty field: show recently visited and searched pages, like Chrome does.
+        if (query.isEmpty()) {
+            suggestToken++
+            renderSuggestions(recentSuggestions())
+            return
+        }
+        if (query.length < 2) {
             hideSuggestions()
             return
         }
         val token = ++suggestToken
         val task = Runnable { fetchSuggestions(query, token) }
         suggestRunnable = task
-        suggestHandler.postDelayed(task, 240)
+        suggestHandler.postDelayed(task, 180)
+    }
+
+    private fun recentSuggestions(): List<SuggestItem> =
+        loadHistory().take(6).map {
+            SuggestItem(it.title.ifBlank { displayUrl(it.url) }, displayUrl(it.url), it.url)
+        }
+
+    private fun historySuggestions(query: String, limit: Int): List<SuggestItem> {
+        val needle = query.lowercase(Locale.ROOT)
+        return loadHistory().asSequence()
+            .filter {
+                it.url.lowercase(Locale.ROOT).contains(needle) ||
+                    it.title.lowercase(Locale.ROOT).contains(needle)
+            }
+            .take(limit)
+            .map { SuggestItem(it.title.ifBlank { displayUrl(it.url) }, displayUrl(it.url), it.url) }
+            .toList()
     }
 
     private fun fetchSuggestions(query: String, token: Int) {
         thread(name = "uniq-suggestions") {
-            val items = try {
+            val local = historySuggestions(query, 3)
+            val remote = try {
                 querySuggestions(query)
             } catch (_: Throwable) {
                 emptyList()
             }
+            val seen = local.map { it.label.lowercase(Locale.ROOT) }.toMutableSet()
+            val items = local + remote
+                .filter { seen.add(it.lowercase(Locale.ROOT)) }
+                .map { SuggestItem(it, null, null) }
             runOnUiThread {
                 if (token != suggestToken || !address.hasFocus()) return@runOnUiThread
-                renderSuggestions(items)
+                renderSuggestions(items.take(6))
             }
         }
     }
@@ -1057,29 +1169,53 @@ class BrowserActivity : Activity() {
         }
     }
 
-    private fun renderSuggestions(items: List<String>) {
+    private fun renderSuggestions(items: List<SuggestItem>) {
         if (!::suggestPanel.isInitialized) return
         suggestPanel.removeAllViews()
         if (items.isEmpty()) {
             suggestPanel.visibility = View.GONE
             return
         }
-        items.forEach { suggestion ->
-            suggestPanel.addView(TextView(this).apply {
-                text = suggestion
+        items.forEach { item ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(18), dp(9), dp(18), dp(9))
+                isClickable = true
+                isFocusable = false
+                foreground = selectableForeground()
+                setOnClickListener {
+                    val target = item.url
+                    if (target != null) {
+                        address.clearFocus()
+                        navigate(target)
+                    } else {
+                        pickSuggestion(item.label)
+                    }
+                }
+            }
+            row.addView(TextView(this).apply {
+                text = item.label
                 textSize = 15f
                 setTextColor(fg)
                 setSingleLine(true)
                 ellipsize = TextUtils.TruncateAt.END
-                setPadding(dp(18), dp(12), dp(18), dp(12))
-                isClickable = true
-                isFocusable = false
-                foreground = selectableForeground()
-                setOnClickListener { pickSuggestion(suggestion) }
             }, LinearLayout.LayoutParams(-1, -2))
+            if (!item.detail.isNullOrBlank() && item.detail != item.label) {
+                row.addView(TextView(this).apply {
+                    text = item.detail
+                    textSize = 12f
+                    setTextColor(muted)
+                    setSingleLine(true)
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(2), 0, 0)
+                }, LinearLayout.LayoutParams(-1, -2))
+            }
+            suggestPanel.addView(row, LinearLayout.LayoutParams(-1, -2))
         }
         suggestPanel.addView(View(this).apply { setBackgroundColor(divider) }, LinearLayout.LayoutParams(-1, 1))
         suggestPanel.visibility = View.VISIBLE
+        suggestPanel.alpha = 0f
+        suggestPanel.animate().alpha(1f).setDuration(120).start()
     }
 
     private fun pickSuggestion(suggestion: String) {
@@ -1094,6 +1230,106 @@ class BrowserActivity : Activity() {
         suggestToken++
         suggestRunnable?.let { suggestHandler.removeCallbacks(it) }
         suggestRunnable = null
+    }
+
+    // Chrome-style omnibox: the host is shown without the scheme or a leading "www.",
+    // and the full address appears only while the field is being edited.
+    private fun displayUrl(url: String): String {
+        if (url.isBlank()) return ""
+        return try {
+            val uri = Uri.parse(url)
+            val scheme = uri.scheme?.lowercase(Locale.ROOT)
+            if (scheme != "http" && scheme != "https") {
+                url
+            } else {
+                val host = uri.host?.removePrefix("www.")
+                if (host.isNullOrBlank()) {
+                    url
+                } else {
+                    val path = uri.path.orEmpty().trimEnd('/')
+                    buildString {
+                        append(host)
+                        append(path)
+                        uri.query?.takeIf { it.isNotBlank() }?.let { append('?').append(it) }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            url
+        }
+    }
+
+    private fun syncAddress(url: String) {
+        if (!::address.isInitialized) return
+        if (address.hasFocus()) return
+        syncingAddress = true
+        address.setText(displayUrl(url))
+        syncingAddress = false
+    }
+
+    private fun enterSearchMode() {
+        if (searchMode) {
+            showKeyboard()
+            return
+        }
+        searchMode = true
+        showToolbar()
+        val url = tabs.getOrNull(activeTab)?.url.orEmpty()
+        syncingAddress = true
+        if (url.isNotBlank()) address.setText(url)
+        syncingAddress = false
+        address.selectAll()
+        setToolbarControlsVisible(false)
+        val scrim = ensureSearchScrim()
+        scrim.visibility = View.VISIBLE
+        scrim.animate().alpha(1f).setDuration(170).start()
+        renderSuggestions(recentSuggestions())
+        showKeyboard()
+    }
+
+    private fun exitSearchMode() {
+        hideSuggestions()
+        if (!searchMode) return
+        searchMode = false
+        setToolbarControlsVisible(true)
+        searchScrim?.let { scrim ->
+            scrim.animate().alpha(0f).setDuration(140).withEndAction {
+                if (!searchMode) scrim.visibility = View.GONE
+            }.start()
+        }
+        val tab = tabs.getOrNull(activeTab) ?: return
+        applyTabChrome(tab)
+        syncAddress(tab.url)
+    }
+
+    private fun setToolbarControlsVisible(visible: Boolean) {
+        if (!::toolbarRow.isInitialized) return
+        listOfNotNull(homeButton, newTabButton, tabsButton, moreButton).forEach { view ->
+            view.animate().cancel()
+            if (visible) {
+                view.visibility = View.VISIBLE
+                view.alpha = 0f
+                view.animate().alpha(1f).setDuration(170).start()
+            } else {
+                view.animate().alpha(0f).setDuration(110).withEndAction {
+                    if (searchMode) view.visibility = View.GONE
+                }.start()
+            }
+        }
+    }
+
+    private fun ensureSearchScrim(): View {
+        searchScrim?.let { return it }
+        val scrim = View(this).apply {
+            setBackgroundColor(if (darkMode) Color.argb(160, 0, 0, 0) else Color.argb(96, 0, 0, 0))
+            alpha = 0f
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener { address.clearFocus() }
+        }
+        contentArea.addView(scrim, 1, FrameLayout.LayoutParams(-1, -1))
+        searchScrim = scrim
+        return scrim
     }
 
     private fun openAddress() {
@@ -1126,7 +1362,7 @@ class BrowserActivity : Activity() {
         tab.title = Uri.parse(url).host ?: url
         pageArea.removeAllViews()
         pageArea.addView(web, FrameLayout.LayoutParams(-1, -1))
-        address.setText(url)
+        syncAddress(url)
         address.clearFocus()
         installPageRules(tab, url)
         showToolbar()
@@ -1445,7 +1681,7 @@ class BrowserActivity : Activity() {
             setTextColor(fg)
         })
         toggleLabels.addView(TextView(this).apply {
-            text = if (blockerReady) "Brave filter engine" else "Not ready"
+            text = if (blockerReady) "Ads and trackers are blocked" else "Not ready"
             textSize = 12f
             setTextColor(muted)
             setPadding(0, dp(3), 0, 0)
@@ -1473,6 +1709,31 @@ class BrowserActivity : Activity() {
                 startBlocker()
             })
         }
+
+        val desktopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(6), dp(10))
+            background = rounded(surface, dp(14))
+        }
+        val desktopLabels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        desktopLabels.addView(TextView(this).apply {
+            text = "Desktop site"
+            textSize = 15f
+            setTextColor(fg)
+        })
+        desktopLabels.addView(TextView(this).apply {
+            text = "Load the full desktop version of pages"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+        desktopRow.addView(desktopLabels, LinearLayout.LayoutParams(0, -2, 1f))
+        desktopRow.addView(Switch(this).apply {
+            isChecked = desktopSite
+            setOnCheckedChangeListener { _, checked -> setDesktopSite(checked) }
+        })
+        body.addView(desktopRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
         val engineRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1590,12 +1851,6 @@ class BrowserActivity : Activity() {
         }
         scroll.addView(body)
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        panel.addView(TextView(this).apply {
-            text = "Network filtering by Brave adblock-rust"
-            textSize = 11f
-            setTextColor(muted)
-            setPadding(dp(4), dp(6), 0, dp(4))
-        })
 
         overlay.addView(panel, FrameLayout.LayoutParams(panelWidth, -1, Gravity.END))
         showOverlay(overlay)
@@ -2555,7 +2810,7 @@ class BrowserActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Uniq")
             .setMessage(
-                "Version $version\n\nA lightweight WebView browser with network and cosmetic filtering from Brave's adblock-rust engine. Bundled filter lists are a pinned snapshot and are not updated live."
+                "Version $version\n\nFast, private browsing with built-in ad and tracker blocking."
             )
             .setPositiveButton("Close", null)
             .show()
@@ -2586,6 +2841,7 @@ class BrowserActivity : Activity() {
         searchEngine = engines.firstOrNull { it.name == prefs.getString(KEY_ENGINE, null) } ?: engines.first()
         themeMode = prefs.getInt(KEY_THEME, THEME_SYSTEM)
         blockerEnabled = prefs.getBoolean(KEY_BLOCKING, true)
+        desktopSite = prefs.getBoolean(KEY_DESKTOP, false)
         shortcuts = loadShortcuts()
         userScripts = loadUserScripts()
         removeExampleUserScript()
@@ -3091,9 +3347,9 @@ class BrowserActivity : Activity() {
             exitFullscreen()
             return
         }
-        if (this::suggestPanel.isInitialized && suggestPanel.visibility == View.VISIBLE) {
-            hideSuggestions()
+        if (searchMode) {
             address.clearFocus()
+            hideSuggestions()
             return
         }
         val overlay = activeOverlay
@@ -3131,6 +3387,7 @@ class BrowserActivity : Activity() {
         const val KEY_HISTORY = "history"
         const val KEY_THEME = "theme_mode"
         const val KEY_BLOCKING = "adblock_enabled"
+        const val KEY_DESKTOP = "desktop_site"
         const val KEY_SHORTCUTS = "shortcuts"
         const val KEY_DOWNLOADS = "download_ids"
         const val KEY_USERSCRIPTS = "userscripts"

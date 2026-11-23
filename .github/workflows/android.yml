@@ -48,7 +48,7 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      - name: Verify Brave blocker against bundled filter data
+      - name: Verify the ad blocker against bundled filter data
         run: cargo test --manifest-path native-adblock/Cargo.toml --test blocking_smoke
 
       - name: Build Android native libraries
