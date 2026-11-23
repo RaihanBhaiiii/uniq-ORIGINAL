@@ -35,5 +35,5 @@ android {
 }
 
 dependencies {
-    implementation("org.mozilla.geckoview:geckoview:143.0.20251003115653")
+    implementation("androidx.webkit:webkit:1.12.1")
 }
