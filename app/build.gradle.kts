@@ -29,6 +29,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -41,7 +42,10 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    packaging { jniLibs.useLegacyPackaging = false }
+    // Compress the engine's native libraries inside the APK. Uncompressed libraries make the
+    // download ~140 MB per architecture; compressed they are less than half that, and Android
+    // unpacks them once at install time instead.
+    packaging { jniLibs.useLegacyPackaging = true }
 }
 
 dependencies {

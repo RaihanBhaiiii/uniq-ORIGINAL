@@ -131,6 +131,7 @@
     <ol>
       <li><strong>Almost everyone needs the 64-bit ARM file</strong> (<code>uniq-browser-arm64-v8a.apk</code>). Every 64-bit Android phone, including Android 7, 8 and 9 devices, uses it.</li>
       <li>Take the 32-bit ARM file (<code>uniq-browser-armeabi-v7a.apk</code>) only if the 64-bit APK is rejected with <code>INSTALL_FAILED_NO_MATCHING_ABIS</code> or your phone is an older 32-bit-only device.</li>
+      <li>Expect a big file either way. The engine is a single ~140 MB native library that is stored compressed in the APK and unpacked at install, so the download is much larger than a WebView browser's.</li>
       <li>There is deliberately <strong>no universal APK</strong>. The browser engine is bundled per architecture, so shipping both would double the download for nothing.</li>
     </ol>
   </section>
@@ -139,7 +140,7 @@
     <h2>How to install</h2>
     <ol>
       <li><strong>Uninstall the old Uniq Browser first</strong> if you have one, including the old WebView-based build. The engine changed and the signing key is new, so Android refuses to install over it.</li>
-      <li>Free up about <strong>200 MB</strong> of storage: each APK is a large file (the engine alone is tens of MB) and Android needs room to unpack it.</li>
+      <li>Free up about <strong>300 MB</strong> of storage. The download itself is roughly 60-90 MB because it carries the bundled browser engine, and Android unpacks the engine once during install, so the installed app needs more space than the APK.</li>
       <li>Tap a download button above and wait for the APK to finish saving.</li>
       <li>Open it from your <strong>Downloads</strong> or <strong>Files</strong> app, or from the download notification.</li>
       <li>When Android blocks the install, allow <strong>Install unknown apps</strong> for the app you are installing from (Chrome, Files, or whatever opened the APK), then tap Install anyway.</li>
@@ -157,7 +158,7 @@
     <ul>
       <li><strong>Android 7.0 (API 24) or newer</strong>, including Android 7, 8, 9, 10, 11, 12, 13, 14 and 15.</li>
       <li>An ARM phone (practically every Android phone). Choose the 64-bit download first, the 32-bit one only if needed.</li>
-      <li>About 200 MB free storage for the download plus the installed app.</li>
+      <li>Around 300 MB free storage: 60-90 MB for the download, plus the unpacked engine that Android creates on install.</li>
       <li>This build renders pages with the <strong>Gecko 143 engine</strong> instead of the old Android WebView, which is what fixes sites that loaded broken or blank in the old version.</li>
     </ul>
   </section>
