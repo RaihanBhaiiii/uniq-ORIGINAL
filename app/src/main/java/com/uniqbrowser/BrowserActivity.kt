@@ -80,6 +80,7 @@ class BrowserActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("uniq_prefs", Context.MODE_PRIVATE) }
 
     private var themeMode = THEME_SYSTEM
+    @Volatile
     private var blockerEnabled = true
 
     private val darkMode: Boolean
@@ -148,7 +149,9 @@ class BrowserActivity : Activity() {
 
     private val tabs = mutableListOf<BrowserTab>()
     private var activeTab = 0
+    @Volatile
     private var blockerReady = false
+    @Volatile
     private var blockerError = false
     private var geckoReady = false
     private var extensionFiltersReady = false
@@ -492,10 +495,29 @@ class BrowserActivity : Activity() {
                 runtime.webExtensionController.setAllowedInPrivateBrowsing(extension, true).accept({
                     geckoReady = true
                     finishGeckoStartupIfReady()
+                    Handler(Looper.getMainLooper()).postDelayed(
+                        { startBrowsingIfStillWaiting() },
+                        4000
+                    )
                 }, { onBlockerFailed() })
             }
         }, { onBlockerFailed() })
     }
+
+    // The extension is installed but has not confirmed request blocking yet. Browsing must not
+    // wait forever on a startup message, so pages load and blocking joins in when it reports.
+    private fun startBrowsingIfStillWaiting() {
+        if (blockerReady) return
+        blockerError = true
+        blockerReady = true
+        address.isEnabled = true
+        pendingUrl?.let { url -> pendingUrl = null; navigate(url) }
+        renderActiveTab()
+    }
+
+    // True only when the engine loaded and the extension confirmed request blocking, which is
+    // what the settings row reports and what per-request decisions depend on.
+    private fun blockingActive(): Boolean = blockerEnabled && blockerReady && extensionFiltersReady
 
     private fun finishGeckoStartupIfReady() {
         if (!geckoReady || !extensionFiltersReady) return
@@ -532,13 +554,41 @@ class BrowserActivity : Activity() {
                         .put("blocking", blockerEnabled)
                 )
             }
-            "settings" -> GeckoResult.fromValue(JSONObject().put("blocking", blockerEnabled))
+            // The engine is the only thing that knows whether the Brave rule set is loaded,
+            // so the extension asks it rather than parsing the list a second time.
+            "settings" -> GeckoResult.fromValue(
+                JSONObject()
+                    .put("blocking", blockerEnabled)
+                    .put("ready", NativeAdBlocker.nativeIsReady())
+            )
+            // One decision per request from the extension's blocking webRequest listener.
+            "block" -> {
+                val url = message.optString("url")
+                val sourceUrl = message.optString("documentUrl", tab.url)
+                val requestType = message.optString("requestType", "other")
+                val method = message.optString("method", "GET")
+                val blocked = blockingActive() && url.isNotBlank() && isWebUrl(url) && try {
+                    NativeAdBlocker.nativeShouldBlock(url, sourceUrl, requestType, method)
+                } catch (_: Throwable) {
+                    false
+                }
+                GeckoResult.fromValue(JSONObject().put("block", blocked))
+            }
             "filters-ready" -> {
-                val ready = message.optBoolean("ready") && message.optInt("ruleCount") > 0
+                val ready = message.optBoolean("ready")
+                val reason = message.optString("reason")
                 runOnUiThread {
                     extensionFiltersReady = ready
                     filtersReady = ready
-                    if (ready) finishGeckoStartupIfReady() else onBlockerFailed()
+                    if (ready) {
+                        finishGeckoStartupIfReady()
+                    } else {
+                        android.util.Log.w(
+                            "UniqProtection",
+                            "Request blocking unavailable: $reason"
+                        )
+                        onBlockerFailed()
+                    }
                 }
                 GeckoResult.fromValue(JSONObject())
             }
@@ -2064,7 +2114,12 @@ class BrowserActivity : Activity() {
             setTextColor(fg)
         })
         toggleLabels.addView(TextView(this).apply {
-            text = if (blockerReady) "Ads and trackers are blocked" else "Not ready"
+            text = when {
+                !blockerReady -> "Starting\u2026"
+                blockerError || !extensionFiltersReady ->
+                    "Filters not loaded \u2014 browsing without blocking"
+                else -> "Ads and trackers are blocked"
+            }
             textSize = 12f
             setTextColor(muted)
             setPadding(0, dp(3), 0, 0)

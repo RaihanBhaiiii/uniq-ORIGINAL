@@ -69,19 +69,31 @@ pub extern "system" fn Java_com_uniqbrowser_NativeAdBlocker_nativeShouldBlock(
         java_string(&mut env, request_type),
         java_string(&mut env, method),
     ) else {
-        return JNI_TRUE;
+        return JNI_FALSE;
     };
     let Ok(request) = Request::new(&url, &source_url, &request_type, &method) else {
         return JNI_FALSE;
     };
 
+    // This is called for every subresource the extension sees, so it must never fail closed:
+    // a missing or rebuilding engine has to let the request through instead of blanking pages.
     match engine_store().lock() {
         Ok(current) => match current.as_ref() {
             Some(engine) if engine.check_network_request(&request).should_block() => JNI_TRUE,
-            Some(_) => JNI_FALSE,
-            None => JNI_TRUE,
+            _ => JNI_FALSE,
         },
-        Err(_) => JNI_TRUE,
+        Err(_) => JNI_FALSE,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_uniqbrowser_NativeAdBlocker_nativeIsReady(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+) -> jboolean {
+    match engine_store().lock() {
+        Ok(current) if current.is_some() => JNI_TRUE,
+        _ => JNI_FALSE,
     }
 }
 
