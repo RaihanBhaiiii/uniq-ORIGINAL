@@ -28,8 +28,11 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // Gecko looks up its own Java classes from native code by name, so shrinking or
+            // renaming them kills the engine while it starts. The download is dominated by
+            // libxul.so anyway, so release builds leave the DEX side alone.
+            isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

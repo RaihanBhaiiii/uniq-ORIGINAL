@@ -5,6 +5,8 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
@@ -242,6 +244,29 @@ class BrowserActivity : Activity() {
         if (tabs.isEmpty()) addTab() else renderActiveTab()
         if (!startUrl.isNullOrBlank()) pendingUrl = startUrl
         startBlocker()
+        maybeShowLastCrash()
+    }
+
+    // Shows the trace the crash handler saved on the previous run, so a crash can be reported
+    // from the phone without a PC.
+    private fun maybeShowLastCrash() {
+        val trace = UniqApp.readLastCrash(this) ?: return
+        if (trace.isBlank()) return
+        AlertDialog.Builder(this)
+            .setTitle("Last crash")
+            .setMessage(trace)
+            .setPositiveButton("Copy") { _, _ ->
+                try {
+                    getSystemService(ClipboardManager::class.java)
+                        ?.setPrimaryClip(ClipData.newPlainText("Uniq crash", trace))
+                    Toast.makeText(this, "Crash log copied", Toast.LENGTH_SHORT).show()
+                } catch (_: Throwable) {
+                }
+                UniqApp.clearLastCrash(this)
+            }
+            .setNegativeButton("Dismiss") { _, _ -> UniqApp.clearLastCrash(this) }
+            .setOnCancelListener { UniqApp.clearLastCrash(this) }
+            .show()
     }
 
     private fun applySystemBars() {
@@ -474,6 +499,10 @@ class BrowserActivity : Activity() {
 
     private fun finishGeckoStartupIfReady() {
         if (!geckoReady || !extensionFiltersReady) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread { finishGeckoStartupIfReady() }
+            return
+        }
         blockerReady = true
         blockerError = false
         address.isEnabled = true
@@ -482,7 +511,17 @@ class BrowserActivity : Activity() {
     }
 
     private fun handleExtensionMessage(tab: BrowserTab, message: Any): GeckoResult<Any>? {
-        if (message !is JSONObject) return GeckoResult.fromValue(JSONObject())
+        // The extension talks to this method from a Gecko thread, and a failure while building
+        // a page script must never take the browser down.
+        return try {
+            if (message !is JSONObject) return GeckoResult.fromValue(JSONObject())
+            handleExtensionMessageUnsafe(tab, message)
+        } catch (_: Throwable) {
+            GeckoResult.fromValue<Any>(JSONObject())
+        }
+    }
+
+    private fun handleExtensionMessageUnsafe(tab: BrowserTab, message: JSONObject): GeckoResult<Any>? {
         return when (message.optString("type")) {
             // The content script asks for the page bundle at document start.
             "page" -> {
@@ -529,16 +568,25 @@ class BrowserActivity : Activity() {
         }
     }
 
+    // Startup failures arrive from Gecko callbacks that may not be on the UI thread, so every
+    // state change here is funnelled through the main thread.
     private fun onBlockerFailed() {
-        blockerReady = false
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread { onBlockerFailed() }
+            return
+        }
         blockerError = true
-        geckoReady = false
-        address.isEnabled = false
+        geckoReady = true
+        // The engine can still render pages without the filter extension, so browsing stays
+        // available instead of leaving the browser stuck on the home screen.
+        blockerReady = true
+        address.isEnabled = true
         Toast.makeText(
             this,
-            "Browser engine or protection filters could not start. Tap Retry in Settings.",
+            "Protection filters could not load. Browsing without blocking.",
             Toast.LENGTH_LONG
         ).show()
+        pendingUrl?.let { url -> pendingUrl = null; navigate(url) }
         renderActiveTab()
     }
 
@@ -684,7 +732,8 @@ class BrowserActivity : Activity() {
 
     private fun ensureRuntime(): GeckoRuntime {
         runtime?.let { return it }
-        val created = GeckoRuntime.create(this)
+        // The runtime outlives the activity, so it must not hold on to it.
+        val created = GeckoRuntime.create(applicationContext)
         runtime = created
         return created
     }
