@@ -1,3 +1,18 @@
+# Third-party notices
+
+## GeckoView (Gecko engine)
+
+Uniq Browser embeds GeckoView 143 (`org.mozilla.geckoview:geckoview`) and Mozilla's
+`geckoview-exoplayer2` integration. Both are distributed by Mozilla under the Mozilla
+Public License 2.0. Corresponding source: <https://hg.mozilla.org/releases/mozilla-release>
+
+## Brave adblock-rust
+
+See [filter-list attribution](docs/FILTER-LISTS.md) for the filter lists and engine used for
+cosmetic filtering and navigation blocking.
+
+---
+
 Mozilla Public License Version 2.0
 ==================================
 

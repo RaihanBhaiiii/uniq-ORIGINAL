@@ -13,7 +13,17 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+    }
+
+    // Release builds are split per CPU architecture and never ship a universal APK, so a
+    // download only carries the Gecko engine build the device can actually run.
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
+        }
     }
 
     buildTypes {
@@ -35,5 +45,6 @@ android {
 }
 
 dependencies {
-    implementation("androidx.webkit:webkit:1.12.1")
+    // Gecko 143 engine. One ABI per split APK keeps each download as small as possible.
+    implementation("org.mozilla.geckoview:geckoview:143.0.20251003115653")
 }

@@ -66,6 +66,14 @@
   }
   .btn:hover { background: var(--blue-dark); }
   .btn:active { transform: translateY(1px); }
+  .btn.secondary {
+    background: transparent;
+    color: var(--blue);
+    border: 1px solid var(--blue);
+    box-shadow: none;
+    margin-top: 12px;
+  }
+  .btn.secondary:hover { background: rgba(11, 79, 212, .08); }
   .meta {
     margin: 12px 2px 0;
     font-size: 13px;
@@ -112,8 +120,11 @@
   <h1>Uniq Browser</h1>
   <p class="tag">A fast, private, ad-blocking Android browser.</p>
 
-  <a class="btn" href="https://github.com/RaihanBhaiiii/uniq-ORIGINAL/releases/download/latest-apk/uniq-browser.apk">Download the latest APK</a>
+  <a class="btn" id="download-arm64" href="https://github.com/RaihanBhaiiii/uniq-ORIGINAL/releases/download/latest-apk/uniq-browser-arm64-v8a.apk">Download for 64-bit ARM</a>
   <p class="meta" id="meta">Signed release build</p>
+
+  <a class="btn secondary" id="download-arm32" href="https://github.com/RaihanBhaiiii/uniq-ORIGINAL/releases/download/latest-apk/uniq-browser-armeabi-v7a.apk">Download for 32-bit ARM</a>
+  <p class="meta" id="meta-arm32">Use this only on older 32-bit devices</p>
 
   <section class="card">
     <h2>How to install</h2>
@@ -133,7 +144,8 @@
     <h2>Requirements</h2>
     <ul>
       <li>Android 7.0 (API 24) or newer.</li>
-      <li>32-bit or 64-bit ARM device (<code>armeabi-v7a</code>, <code>arm64-v8a</code>).</li>
+      <li>ARM device. There is no universal APK: pick the 64-bit (<code>arm64-v8a</code>) download first, and the 32-bit (<code>armeabi-v7a</code>) one only if that fails to install.</li>
+      <li>The Gecko engine is bundled per architecture, so each download is a large file.</li>
     </ul>
   </section>
 
@@ -146,17 +158,25 @@
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (info) {
       if (!info) return;
-      var mb = (info.size / (1024 * 1024)).toFixed(1);
+      if (info.arm64Url) document.getElementById('download-arm64').href = info.arm64Url;
+      if (info.arm32Url) document.getElementById('download-arm32').href = info.arm32Url;
       var when = new Date(info.built);
-      var parts = [
-        'Build #' + info.run,
-        'commit ' + info.sha,
-        mb + ' MB',
-        isNaN(when) ? '' : when.toISOString().slice(0, 10)
-      ].filter(Boolean);
-      document.getElementById('meta').textContent = parts.join(' · ');
+      var date = isNaN(when) ? '' : when.toISOString().slice(0, 10);
+      var arm64 = document.getElementById('meta');
+      if (info.arm64Size) {
+        arm64.textContent = [
+          'Build #' + info.run,
+          'commit ' + info.sha,
+          (info.arm64Size / (1024 * 1024)).toFixed(1) + ' MB',
+          date
+        ].filter(Boolean).join(' · ');
+      }
+      if (info.arm32Size) {
+        document.getElementById('meta-arm32').textContent =
+          'Build #' + info.run + ' · ' + (info.arm32Size / (1024 * 1024)).toFixed(1) + ' MB';
+      }
     })
-    .catch(function () { /* keep the static label */ });
+    .catch(function () { /* keep the static labels */ });
 </script>
 </body>
 </html>

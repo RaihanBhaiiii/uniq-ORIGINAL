@@ -11,6 +11,8 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // GeckoView and its ExoPlayer integration are published by Mozilla.
+        maven("https://maven.mozilla.org/maven2/")
     }
 }
 

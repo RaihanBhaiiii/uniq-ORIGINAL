@@ -49,16 +49,6 @@ import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
-import android.webkit.MimeTypeMap
-import android.webkit.URLUtil
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -68,13 +58,17 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import androidx.webkit.ScriptHandler
-import androidx.webkit.WebSettingsCompat
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayInputStream
+import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.StorageController
+import org.mozilla.geckoview.WebExtension
+import org.mozilla.geckoview.WebResponse
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
@@ -116,13 +110,15 @@ class BrowserActivity : Activity() {
         SearchEngine("Startpage", "https://www.startpage.com/sp/search?query=")
     )
 
-    private data class BrowserTab(
+    private class BrowserTab(
         var title: String = "New tab",
         @Volatile var url: String = "",
         @Volatile var previousUrl: String = "",
-        var webView: WebView? = null,
-        var startScript: ScriptHandler? = null,
-        var documentStartReady: Boolean = false,
+        var view: GeckoView? = null,
+        var session: GeckoSession? = null,
+        var canGoBack: Boolean = false,
+        var canGoForward: Boolean = false,
+        var scrollY: Int = 0,
         var icon: Bitmap? = null,
         val incognito: Boolean = false
     )
@@ -152,6 +148,9 @@ class BrowserActivity : Activity() {
     private var activeTab = 0
     private var blockerReady = false
     private var blockerError = false
+    private var geckoReady = false
+    private var extensionFiltersReady = false
+    private var adblockExtension: WebExtension? = null
     private var pendingUrl: String? = null
     private var searchEngine = engines.first()
 
@@ -178,8 +177,8 @@ class BrowserActivity : Activity() {
     private var pendingDownload: Array<String?>? = null
     private var shortcuts = mutableListOf<Shortcut>()
     private val faviconCache = LruCache<String, Bitmap>(64)
-    private var fullscreenHolder: FrameLayout? = null
-    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var pageFullscreen = false
+    private var activityResumed = false
     private var fullscreenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var playbackActive = false
 
@@ -207,37 +206,10 @@ class BrowserActivity : Activity() {
     private var suggestList: LinearLayout? = null
     private val suggestRows = mutableListOf<LinearLayout>()
 
-    // WebView's stock UA carries legacy tokens ("Version/4.0", "; wv") and an old Chrome
-    // number, which makes Google serve its ancient basic-HTML results page. Report a plain
-    // modern mobile Chrome UA built from the real engine version instead.
-    private val browserUserAgent: String by lazy {
-        val real = try {
-            WebSettings.getDefaultUserAgent(this)
-        } catch (_: Throwable) {
-            ""
-        }
-        val major = Regex("Chrome/(\\d+)").find(real)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        // Chrome 100+ is plenty for Google's modern results page, and Android 7 devices
-        // (Chrome/WebView 119 is the last build for Nougat) keep their real version.
-        if (major >= 100) {
-            real.replace("; wv)", ")").replace("; wv;", ";").replace(" Version/4.0", "")
-        } else {
-            val android = Build.VERSION.RELEASE?.takeIf { it.isNotBlank() } ?: "14"
-            val model = (Build.MODEL ?: "")
-                .replace(';', ' ').replace(')', ' ').replace('(', ' ')
-                .trim().ifEmpty { "K" }
-            "Mozilla/5.0 (Linux; Android $android; $model) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/119.0.6045.193 Mobile Safari/537.36"
-        }
-    }
-
-    // Desktop site mode reports a desktop Chrome UA and uses a wide viewport, so sites
-    // serve their full layout instead of the mobile one.
-    private val desktopUserAgent: String by lazy {
-        val chrome = Regex("Chrome/(\\d+)").find(browserUserAgent)?.groupValues?.get(1) ?: "119"
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) " +
-            "Chrome/$chrome.0.0.0 Safari/537.36"
-    }
+    // Gecko reports its own modern Firefox user agent; plain HTTP helpers only need a
+    // sensible string here.
+    private val HTTP_USER_AGENT =
+        "Mozilla/5.0 (Android 14; Mobile; rv:143.0) Gecko/143.0 Firefox/143.0"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         loadPreferences()
@@ -442,6 +414,9 @@ class BrowserActivity : Activity() {
 
     private fun startBlocker() {
         blockerError = false
+        blockerReady = false
+        geckoReady = false
+        extensionFiltersReady = filtersReady
         thread(name = "brave-filter-init") {
             try {
                 val filters = assets.open("filters.txt").bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -452,11 +427,7 @@ class BrowserActivity : Activity() {
                         onBlockerFailed()
                         return@runOnUiThread
                     }
-                    blockerReady = true
-                    blockerError = false
-                    address.isEnabled = true
-                    pendingUrl?.let { url -> pendingUrl = null; navigate(url) }
-                    renderActiveTab()
+                    installAdblockExtension()
                 }
             } catch (_: Throwable) {
                 runOnUiThread { onBlockerFailed() }
@@ -464,11 +435,110 @@ class BrowserActivity : Activity() {
         }
     }
 
+    private fun installAdblockExtension() {
+        val runtime = try {
+            ensureRuntime()
+        } catch (_: Throwable) {
+            onBlockerFailed()
+            return
+        }
+        runtime.webExtensionController.ensureBuiltIn(
+            "resource://android/assets/uniq/",
+            GECKO_EXTENSION_ID
+        ).accept({ extension ->
+            if (extension == null) {
+                onBlockerFailed()
+            } else {
+                adblockExtension = extension
+                extensionFiltersReady = filtersReady
+                extension.setMessageDelegate(
+                    object : WebExtension.MessageDelegate {
+                        override fun onMessage(
+                            nativeApp: String,
+                            message: Any,
+                            sender: WebExtension.MessageSender
+                        ): GeckoResult<Any>? = handleExtensionMessage(
+                            tabs.getOrNull(activeTab) ?: BrowserTab(),
+                            message
+                        )
+                    },
+                    NATIVE_APP
+                )
+                runtime.webExtensionController.setAllowedInPrivateBrowsing(extension, true).accept({
+                    geckoReady = true
+                    finishGeckoStartupIfReady()
+                }, { onBlockerFailed() })
+            }
+        }, { onBlockerFailed() })
+    }
+
+    private fun finishGeckoStartupIfReady() {
+        if (!geckoReady || !extensionFiltersReady) return
+        blockerReady = true
+        blockerError = false
+        address.isEnabled = true
+        pendingUrl?.let { url -> pendingUrl = null; navigate(url) }
+        renderActiveTab()
+    }
+
+    private fun handleExtensionMessage(tab: BrowserTab, message: Any): GeckoResult<Any>? {
+        if (message !is JSONObject) return GeckoResult.fromValue(JSONObject())
+        return when (message.optString("type")) {
+            // The content script asks for the page bundle at document start.
+            "page" -> {
+                val url = message.optString("url", tab.url)
+                GeckoResult.fromValue(
+                    JSONObject()
+                        .put("script", buildPageScript(url))
+                        .put("blocking", blockerEnabled)
+                )
+            }
+            "settings" -> GeckoResult.fromValue(JSONObject().put("blocking", blockerEnabled))
+            "filters-ready" -> {
+                val ready = message.optBoolean("ready") && message.optInt("ruleCount") > 0
+                runOnUiThread {
+                    extensionFiltersReady = ready
+                    filtersReady = ready
+                    if (ready) finishGeckoStartupIfReady() else onBlockerFailed()
+                }
+                GeckoResult.fromValue(JSONObject())
+            }
+            "playing" -> {
+                runOnUiThread { onPlaybackChanged(message.optBoolean("value")) }
+                GeckoResult.fromValue(JSONObject())
+            }
+            "download" -> {
+                val url = message.optString("url")
+                val name = message.optString("name")
+                runOnUiThread { if (url.isNotBlank()) startDownload(url, null, null, null, name) }
+                GeckoResult.fromValue(JSONObject())
+            }
+            "scroll" -> {
+                runOnUiThread { applyToolbarDelta(message.optInt("delta")) }
+                GeckoResult.fromValue(JSONObject())
+            }
+            "immersive" -> {
+                val active = message.optBoolean("value")
+                runOnUiThread {
+                    pageImmersive = active
+                    if (active) hideToolbar() else showToolbar()
+                }
+                GeckoResult.fromValue(JSONObject())
+            }
+            else -> GeckoResult.fromValue(JSONObject())
+        }
+    }
+
     private fun onBlockerFailed() {
         blockerReady = false
         blockerError = true
+        geckoReady = false
         address.isEnabled = false
-        Toast.makeText(this, "Ad blocking could not start. Open Settings to retry.", Toast.LENGTH_LONG).show()
+        Toast.makeText(
+            this,
+            "Browser engine or protection filters could not start. Tap Retry in Settings.",
+            Toast.LENGTH_LONG
+        ).show()
         renderActiveTab()
     }
 
@@ -490,22 +560,30 @@ class BrowserActivity : Activity() {
         applyTabChrome(tab)
         hideRefreshIndicator()
         pageArea.removeAllViews()
-        var web = tab.webView
-        if (web == null && tab.url.isNotBlank() && blockerReady) {
-            web = createWebView(tab)
-            installPageRules(tab, tab.url)
-            web.loadUrl(tab.url)
-            progress.visibility = View.VISIBLE
-            progress.progress = 0
+        // Hidden tabs stay loaded (history, form state, cached pages) but give back memory.
+        tabs.forEachIndexed { index, entry ->
+            try {
+                entry.session?.setActive(activityResumed && index == activeTab)
+            } catch (_: Throwable) {
+            }
         }
-        if (web == null || tab.url.isBlank()) {
+        var view = tab.view
+        var attached = false
+        if (view == null && tab.url.isNotBlank() && blockerReady) {
+            view = createTabView(tab)
+            openUrl(tab, tab.url)
+            attached = true
+        } else if (view != null) {
+            tab.session?.setActive(activityResumed)
+        }
+        if (view == null || tab.url.isBlank()) {
             if (!standaloneMode) {
                 pageArea.addView(buildHomePanel(), FrameLayout.LayoutParams(-1, -1))
                 address.setText("")
                 showToolbar()
             }
         } else {
-            pageArea.addView(web, FrameLayout.LayoutParams(-1, -1))
+            if (!attached) pageArea.addView(view, FrameLayout.LayoutParams(-1, -1))
             syncAddress(tab.url)
         }
         updateTabsButton()
@@ -604,153 +682,245 @@ class BrowserActivity : Activity() {
         return scroll
     }
 
-    private fun createWebView(tab: BrowserTab): WebView {
-        return WebView(this).apply {
-            if (darkMode) {
-                setBackgroundColor(Color.rgb(24, 25, 27))
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
-                    WebSettingsCompat.setForceDark(settings, WebSettingsCompat.FORCE_DARK_ON)
-                }
-            } else {
-                setBackgroundColor(Color.WHITE)
-            }
-            settings.javaScriptEnabled = true
-            applyDesktopSiteMode(this)
-            settings.domStorageEnabled = true
-            settings.allowFileAccess = false
-            settings.allowContentAccess = false
-            settings.javaScriptCanOpenWindowsAutomatically = false
-            settings.setSupportMultipleWindows(false)
-            settings.mediaPlaybackRequiresUserGesture = true
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            if (tab.incognito) settings.cacheMode = WebSettings.LOAD_NO_CACHE
-            if (Build.VERSION.SDK_INT >= 26) settings.safeBrowsingEnabled = true
-            addJavascriptInterface(PlaybackBridge(), "UniqPlayback")
-            addJavascriptInterface(ChromeBridge(), "UniqChrome")
-            addJavascriptInterface(DownloadBridge(), "UniqDownload")
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
-            attachScrollHide(this)
-            setOnTouchListener { view, event ->
-                handlePullToRefresh(view as WebView, event)
-                false
-            }
-            webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest): WebResourceResponse? {
-                    val requestUrl = request.url.toString()
-                    if (!requestUrl.startsWith("http://") && !requestUrl.startsWith("https://")) return null
-                    if (!blockerEnabled || !blockerReady) return null
-                    val headers = request.requestHeaders.entries.associate {
-                        it.key.lowercase(Locale.ROOT) to it.value.lowercase(Locale.ROOT)
-                    }
-                    val source = headers["referer"]?.takeIf { it.isNotBlank() }
-                        ?: if (request.isForMainFrame) tab.previousUrl else tab.url
-                    val type = classifyRequest(request, headers)
-                    val blocked = try {
-                        NativeAdBlocker.nativeShouldBlock(requestUrl, source, type, request.method ?: "GET")
-                    } catch (_: Throwable) {
-                        true
-                    }
-                    if (!blocked) return null
-                    return WebResourceResponse(
-                        "text/plain", "UTF-8",                         403, "Blocked",
-                        mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(ByteArray(0))
-                    )
-                }
-
-                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest): Boolean {
-                    val target = request.url.toString()
-                    if (target.startsWith("http://") || target.startsWith("https://")) {
-                        if (request.isForMainFrame) {
-                            tab.previousUrl = tab.url
-                            tab.url = target
-                        }
-                        return false
-                    }
-                    return try {
-                        startActivity(Intent(Intent.ACTION_VIEW, request.url))
-                        true
-                    } catch (_: Throwable) {
-                        true
-                    }
-                }
-
-                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                    super.onPageStarted(view, url, favicon)
-                    if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
-                        tab.url = url
-                        tab.title = Uri.parse(url).host ?: url
-                        if (tabs.getOrNull(activeTab) === tab) {
-                            syncAddress(url)
-                            pageImmersive = false
-                            showToolbar()
-                            this@BrowserActivity.progress.visibility = View.VISIBLE
-                            this@BrowserActivity.progress.progress = 8
-                            installPageRules(tab, url)
-                        }
-                    }
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    this@BrowserActivity.progress.visibility = View.GONE
-                    hideRefreshIndicator()
-                    if (url != null) injectPageRules(view, url)
-                    if (url != null && !tab.incognito) recordHistory(url, tab.title)
-                }
-            }
-            webChromeClient = object : WebChromeClient() {
-                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                    if (tabs.getOrNull(activeTab) === tab) {
-                        this@BrowserActivity.progress.progress = newProgress
-                        this@BrowserActivity.progress.visibility =
-                            if (newProgress >= 100) View.GONE else View.VISIBLE
-                    }
-                }
-
-                override fun onReceivedTitle(view: WebView?, pageTitle: String?) {
-                    if (!pageTitle.isNullOrBlank()) tab.title = pageTitle
-                }
-
-                override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
-                    if (icon != null) tab.icon = icon
-                }
-
-                override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback?) {
-                    enterFullscreen(view, callback)
-                }
-
-                override fun onHideCustomView() {
-                    cleanupFullscreen()
-                }
-            }
-            setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-                startDownload(url, userAgent, contentDisposition, mimeType)
-            }
-        }.also { tab.webView = it }
+    private fun ensureRuntime(): GeckoRuntime {
+        runtime?.let { return it }
+        val created = GeckoRuntime.create(this)
+        runtime = created
+        return created
     }
 
-    private fun applyDesktopSiteMode(web: WebView) {
-        val settings = web.settings
-        settings.setSupportZoom(true)
-        settings.displayZoomControls = false
+    private fun isWebUrl(url: String): Boolean =
+        url.startsWith("http://") || url.startsWith("https://")
+
+    private fun openExternally(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun createTabView(tab: BrowserTab): GeckoView {
+        val view = GeckoView(this)
+        view.setBackgroundColor(if (darkMode) Color.rgb(24, 25, 27) else Color.WHITE)
+        view.setSession(openSession(tab))
+        view.setOnTouchListener { _, event ->
+            handlePullToRefresh(tab, event)
+            false
+        }
+        tab.view = view
+        return view
+    }
+
+    private fun geckoSessionSettings(tab: BrowserTab): GeckoSessionSettings {
+        val builder = GeckoSessionSettings.Builder()
+            .usePrivateMode(tab.incognito)
+            .useTrackingProtection(blockerEnabled)
+            .allowJavascript(true)
+            // Audio and video keep running while this tab sits in the background.
+            .suspendMediaWhenInactive(false)
         if (desktopSite) {
-            settings.userAgentString = desktopUserAgent
-            settings.useWideViewPort = true
-            settings.loadWithOverviewMode = true
-            settings.builtInZoomControls = true
+            builder.userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_DESKTOP)
+            builder.viewportMode(GeckoSessionSettings.VIEWPORT_MODE_DESKTOP)
         } else {
-            settings.userAgentString = browserUserAgent
-            settings.useWideViewPort = false
-            settings.loadWithOverviewMode = false
-            settings.builtInZoomControls = false
+            builder.userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_MOBILE)
+            builder.viewportMode(GeckoSessionSettings.VIEWPORT_MODE_MOBILE)
+        }
+        return builder.build()
+    }
+
+    private fun openSession(tab: BrowserTab): GeckoSession {
+        val session = GeckoSession(geckoSessionSettings(tab))
+        session.setNavigationDelegate(object : GeckoSession.NavigationDelegate {
+            override fun onLocationChange(
+                session: GeckoSession,
+                url: String?,
+                permissions: List<GeckoSession.PermissionDelegate.ContentPermission>,
+                hasUserGesture: Boolean
+            ) {
+                if (url == null || !isWebUrl(url)) return
+                tab.url = url
+                tab.title = Uri.parse(url).host ?: url
+                if (tabs.getOrNull(activeTab) === tab) {
+                    syncAddress(url)
+                    pageImmersive = false
+                    showToolbar()
+                }
+            }
+
+            override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
+                tab.canGoBack = canGoBack
+            }
+
+            override fun onCanGoForward(session: GeckoSession, canGoForward: Boolean) {
+                tab.canGoForward = canGoForward
+            }
+
+            override fun onLoadRequest(
+                session: GeckoSession,
+                request: GeckoSession.NavigationDelegate.LoadRequest
+            ): GeckoResult<AllowOrDeny>? {
+                val target = request.uri
+                if (!isWebUrl(target)) {
+                    val scheme = Uri.parse(target).scheme?.lowercase(Locale.ROOT).orEmpty()
+                    // In-page and Gecko-internal schemes stay inside the engine.
+                    if (scheme == "about" || scheme == "data" || scheme == "javascript" ||
+                        scheme == "blob"
+                    ) {
+                        return null
+                    }
+                    if (scheme == "file" || scheme == "content") {
+                        return GeckoResult.deny()
+                    }
+                    // mailto:, intent:, market: and similar links belong to another app.
+                    openExternally(target)
+                    return GeckoResult.deny()
+                }
+                if (blockerEnabled && blockerReady) {
+                    val blocked = try {
+                        NativeAdBlocker.nativeShouldBlock(target, tab.url, "document", "GET")
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (blocked) return GeckoResult.deny()
+                }
+                return null
+            }
+
+            override fun onSubframeLoadRequest(
+                session: GeckoSession,
+                request: GeckoSession.NavigationDelegate.LoadRequest
+            ): GeckoResult<AllowOrDeny>? {
+                val target = request.uri
+                if (!isWebUrl(target) || !blockerEnabled || !blockerReady) return null
+                val blocked = try {
+                    NativeAdBlocker.nativeShouldBlock(target, tab.url, "subdocument", "GET")
+                } catch (_: Throwable) {
+                    false
+                }
+                return if (blocked) GeckoResult.deny() else null
+            }
+
+            // Uniq is single-window. target="_blank" links and popups load in this tab,
+            // which keeps one history per tab instead of stacking windows on the page.
+            override fun onNewSession(
+                session: GeckoSession,
+                uri: String
+            ): GeckoResult<GeckoSession>? {
+                if (isWebUrl(uri) && tabs.getOrNull(activeTab) === tab) {
+                    Handler(Looper.getMainLooper()).post {
+                        if (tab.session === session) session.loadUri(uri)
+                    }
+                }
+                return null
+            }
+        })
+        session.setProgressDelegate(object : GeckoSession.ProgressDelegate {
+            override fun onPageStart(session: GeckoSession, url: String) {
+                if (!isWebUrl(url)) return
+                tab.url = url
+                tab.scrollY = 0
+                if (tabs.getOrNull(activeTab) === tab) {
+                    syncAddress(url)
+                    pageImmersive = false
+                    showToolbar()
+                    progress.visibility = View.VISIBLE
+                    progress.progress = 8
+                }
+            }
+
+            override fun onProgressChange(session: GeckoSession, value: Int) {
+                if (tabs.getOrNull(activeTab) !== tab) return
+                progress.progress = value
+                progress.visibility = if (value >= 100) View.GONE else View.VISIBLE
+            }
+
+            override fun onPageStop(session: GeckoSession, success: Boolean) {
+                if (tabs.getOrNull(activeTab) === tab) {
+                    progress.visibility = View.GONE
+                    hideRefreshIndicator()
+                }
+                if (success && tab.url.isNotBlank() && !tab.incognito) {
+                    recordHistory(tab.url, tab.title)
+                }
+            }
+        })
+        session.setScrollDelegate(object : GeckoSession.ScrollDelegate {
+            override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) {
+                val delta = scrollY - tab.scrollY
+                tab.scrollY = scrollY
+                if (tabs.getOrNull(activeTab) !== tab) return
+                applyToolbarDelta(delta)
+            }
+        })
+        session.setContentDelegate(object : GeckoSession.ContentDelegate {
+            override fun onTitleChange(session: GeckoSession, title: String?) {
+                if (!title.isNullOrBlank()) tab.title = title
+            }
+
+            override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
+                if (fullScreen) enterFullscreen() else exitFullscreen()
+            }
+
+            override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
+                // Gecko hands downloads and other non-renderable responses to the app.
+                val disposition = response.headers.entries.firstOrNull {
+                    it.key.equals("content-disposition", ignoreCase = true)
+                }?.value
+                val mime = response.headers.entries.firstOrNull {
+                    it.key.equals("content-type", ignoreCase = true)
+                }?.value?.substringBefore(';')
+                startDownload(response.uri, null, disposition, mime)
+            }
+
+            // A page asking to close itself closes its tab.
+            override fun onCloseRequest(session: GeckoSession) {
+                val index = tabs.indexOfFirst { it.session === session }
+                if (index >= 0) closeTab(index)
+            }
+
+            override fun onCrash(session: GeckoSession) {
+                if (tabs.getOrNull(activeTab) !== tab) return
+                Toast.makeText(this@BrowserActivity, "The page crashed — reloading", Toast.LENGTH_SHORT).show()
+                session.reload()
+            }
+        })
+        adblockExtension?.let { extension ->
+            session.webExtensionController.setMessageDelegate(
+                extension,
+                object : WebExtension.MessageDelegate {
+                    override fun onMessage(
+                        nativeApp: String,
+                        message: Any,
+                        sender: WebExtension.MessageSender
+                    ): GeckoResult<Any>? = handleExtensionMessage(tab, message)
+                },
+                NATIVE_APP
+            )
+        }
+        session.open(ensureRuntime())
+        session.setActive(activityResumed && tabs.getOrNull(activeTab) === tab)
+        tab.session = session
+        return session
+    }
+
+    private fun applyDesktopModeToSessions() {
+        tabs.forEach { tab ->
+            val settings = tab.session?.settings ?: return@forEach
+            if (desktopSite) {
+                settings.userAgentMode = GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                settings.viewportMode = GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+            } else {
+                settings.userAgentMode = GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+                settings.viewportMode = GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+            }
         }
     }
 
     private fun setDesktopSite(enabled: Boolean) {
         desktopSite = enabled
         prefs.edit().putBoolean(KEY_DESKTOP, enabled).apply()
-        tabs.forEach { tab -> tab.webView?.let { applyDesktopSiteMode(it) } }
-        tabs.getOrNull(activeTab)?.takeIf { it.url.isNotBlank() }?.webView?.reload()
+        applyDesktopModeToSessions()
+        tabs.getOrNull(activeTab)?.takeIf { it.url.isNotBlank() }?.session?.reload()
         Toast.makeText(
             this,
             if (enabled) "Desktop site on" else "Desktop site off",
@@ -791,7 +961,7 @@ class BrowserActivity : Activity() {
         preferredName: String? = null
     ) {
         try {
-            val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            val guessed = guessDownloadFileName(url, contentDisposition, mimeType)
             val preferred = preferredName?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?.replace(Regex("[\\\\/:*?\"<>|]"), "_")
@@ -809,7 +979,6 @@ class BrowserActivity : Activity() {
                 setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
                 if (!mimeType.isNullOrBlank()) setMimeType(mimeType)
                 userAgent?.takeIf { it.isNotBlank() }?.let { addRequestHeader("User-Agent", it) }
-                CookieManager.getInstance().getCookie(url)?.let { addRequestHeader("Cookie", it) }
             }
             val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             val id = manager.enqueue(request)
@@ -832,11 +1001,11 @@ class BrowserActivity : Activity() {
         }
     }
 
-    private fun handlePullToRefresh(view: WebView, event: MotionEvent) {
+    private fun handlePullToRefresh(tab: BrowserTab, event: MotionEvent) {
         val indicator = refreshIndicator ?: return
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                pullTracking = !view.canScrollVertically(-1)
+                pullTracking = tab.scrollY <= 0
                 pullStartY = event.y
                 pullDistance = 0f
                 pullRevealOnly = toolbarHidden
@@ -860,7 +1029,7 @@ class BrowserActivity : Activity() {
                 pullTracking = false
                 pullDistance = 0f
                 if (shouldReload) {
-                    view.reload()
+                    tab.session?.reload()
                     Toast.makeText(this, "Reloading", Toast.LENGTH_SHORT).show()
                 }
                 hideRefreshIndicator()
@@ -873,28 +1042,6 @@ class BrowserActivity : Activity() {
         indicator.visibility = View.GONE
         indicator.translationY = 0f
         indicator.alpha = 1f
-    }
-
-    private fun installPageRules(tab: BrowserTab, url: String) {
-        val web = tab.webView ?: return
-        tab.startScript?.remove()
-        tab.startScript = null
-        tab.documentStartReady = false
-        val script = buildPageScript(url)
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            try {
-                val uri = Uri.parse(url)
-                val scheme = uri.scheme ?: return
-                val host = uri.host ?: return
-                val port = if (uri.port >= 0) ":${uri.port}" else ""
-                tab.startScript = WebViewCompat.addDocumentStartJavaScript(
-                    web, script, setOf("$scheme://$host$port")
-                )
-                tab.documentStartReady = true
-            } catch (_: Throwable) {
-                tab.documentStartReady = false
-            }
-        }
     }
 
     private fun buildInjectionScript(url: String): String {
@@ -943,9 +1090,26 @@ class BrowserActivity : Activity() {
     """.trimIndent()
 
     private fun buildPageScript(url: String): String {
-        val adblock = if (blockerReady && blockerEnabled) buildInjectionScript(url) else ""
-        return PLAYBACK_SCRIPT + "\n" + CHROME_SCRIPT + "\n" + userscriptBundle(url) + "\n" + adblock
+        val adblock = if (blockerEnabled) buildInjectionScript(url) else ""
+        return BRIDGE_SCRIPT + "\n" + PLAYBACK_SCRIPT + "\n" + CHROME_SCRIPT + "\n" +
+            userscriptBundle(url) + "\n" + adblock
     }
+
+    // Gecko content scripts run in an isolated world and cannot use Android's JavascriptInterface.
+    // Page-side actions are forwarded to this content script with window messages instead.
+    private val BRIDGE_SCRIPT = """
+        (function(){
+          function send(type, values){
+            try { window.postMessage(Object.assign({__uniqBrowserBridge:true,type:type},values||{}),'*'); } catch(e) {}
+          }
+          window.UniqPlayback={setPlaying:function(value){send('playing',{value:!!value});}};
+          window.UniqChrome={
+            onScrollDelta:function(delta){send('scroll',{delta:Number(delta)||0});},
+            setImmersive:function(value){send('immersive',{value:!!value});}
+          };
+          window.UniqDownload={start:function(url,name){send('download',{url:String(url||''),name:String(name||'')});}};
+        })();
+    """.trimIndent()
 
     private val CHROME_SCRIPT = """
         (function(){
@@ -985,40 +1149,6 @@ class BrowserActivity : Activity() {
             setInterval(check, 700);
             check();
           } catch(e) {}
-        })();
-    """.trimIndent()
-
-    private val USERSCRIPT_SHIM = """
-        (function(){
-          if (window.__uniqUserScriptShim) return;
-          window.__uniqUserScriptShim = true;
-          window.unsafeWindow = window;
-          var store = window.localStorage;
-          window.GM_addStyle = function(css){
-            var style = document.createElement('style');
-            style.textContent = css;
-            (document.head || document.documentElement).appendChild(style);
-            return style;
-          };
-          window.GM_setValue = function(key, value){ try { store.setItem('uniq_gm__' + key, JSON.stringify(value)); } catch(e) {} };
-          window.GM_getValue = function(key, fallback){
-            try { var raw = store.getItem('uniq_gm__' + key); return raw === null ? fallback : JSON.parse(raw); } catch(e) { return fallback; }
-          };
-          window.GM_deleteValue = function(key){ try { store.removeItem('uniq_gm__' + key); } catch(e) {} };
-          window.GM_download = function(details){
-            try { window.UniqDownload.start(details.url || '', details.name || ''); } catch(e) {}
-          };
-          window.GM_openInTab = function(url){ window.open(url, '_blank'); };
-          window.GM_xmlhttpRequest = function(details){
-            var options = { method: details.method || 'GET', headers: details.headers || {} };
-            if (details.data) options.body = details.data;
-            fetch(details.url, options).then(function(response){
-              return response.text().then(function(text){
-                if (details.onload) details.onload({ status: response.status, responseText: text, finalUrl: response.url });
-              });
-            }).catch(function(error){ if (details.onerror) details.onerror(error); });
-          };
-          window.GM_notification = function(title, text){ if (window.console) console.info(title + ': ' + text); };
         })();
     """.trimIndent()
 
@@ -1069,38 +1199,39 @@ class BrowserActivity : Activity() {
         })();
     """.trimIndent()
 
-    private fun injectPageRules(view: WebView?, url: String) {
-        if (view == null) return
-        view.evaluateJavascript(buildPageScript(url), null)
-    }
-
-    private fun classifyRequest(request: WebResourceRequest, headers: Map<String, String>): String {
-        if (request.isForMainFrame) return "document"
-        return when (headers["sec-fetch-dest"].orEmpty()) {
-            "iframe", "frame" -> "subdocument"
-            "script" -> "script"
-            "style" -> "stylesheet"
-            "image" -> "image"
-            "font" -> "font"
-            "audio", "video" -> "media"
-            "object", "embed" -> "object"
-            "document" -> "subdocument"
-            "empty" -> if (headers.containsKey("x-requested-with")) "xmlhttprequest" else "fetch"
-            else -> {
-                val accept = headers["accept"].orEmpty()
-                when {
-                    accept.contains("text/css") -> "stylesheet"
-                    accept.contains("image/") -> "image"
-                    accept.contains("font/") || accept.contains("woff") -> "font"
-                    accept.contains("javascript") -> "script"
-                    accept.contains("audio/") || accept.contains("video/") -> "media"
-                    accept.contains("text/html") -> "subdocument"
-                    headers.containsKey("x-requested-with") || accept.contains("application/json") -> "xmlhttprequest"
-                    else -> "other"
-                }
-            }
-        }
-    }
+    private val USERSCRIPT_SHIM = """
+        (function(){
+          if (window.__uniqUserScriptShim) return;
+          window.__uniqUserScriptShim = true;
+          window.unsafeWindow = window;
+          var store = window.localStorage;
+          window.GM_addStyle = function(css){
+            var style = document.createElement('style');
+            style.textContent = css;
+            (document.head || document.documentElement).appendChild(style);
+            return style;
+          };
+          window.GM_setValue = function(key, value){ try { store.setItem('uniq_gm__' + key, JSON.stringify(value)); } catch(e) {} };
+          window.GM_getValue = function(key, fallback){
+            try { var raw = store.getItem('uniq_gm__' + key); return raw === null ? fallback : JSON.parse(raw); } catch(e) { return fallback; }
+          };
+          window.GM_deleteValue = function(key){ try { store.removeItem('uniq_gm__' + key); } catch(e) {} };
+          window.GM_download = function(details){
+            try { window.UniqDownload.start(details.url || '', details.name || ''); } catch(e) {}
+          };
+          window.GM_openInTab = function(url){ window.open(url, '_blank'); };
+          window.GM_xmlhttpRequest = function(details){
+            var options = { method: details.method || 'GET', headers: details.headers || {} };
+            if (details.data) options.body = details.data;
+            fetch(details.url, options).then(function(response){
+              return response.text().then(function(text){
+                if (details.onload) details.onload({ status: response.status, responseText: text, finalUrl: response.url });
+              });
+            }).catch(function(error){ if (details.onerror) details.onerror(error); });
+          };
+          window.GM_notification = function(title, text){ if (window.console) console.info(title + ': ' + text); };
+        })();
+    """.trimIndent()
 
     private data class SuggestItem(val label: String, val detail: String?, val url: String?)
 
@@ -1185,7 +1316,7 @@ class BrowserActivity : Activity() {
         val connection = (URL(suggestionEndpoint() + Uri.encode(query)).openConnection() as HttpURLConnection).apply {
             connectTimeout = 4000
             readTimeout = 4000
-            setRequestProperty("User-Agent", browserUserAgent)
+            setRequestProperty("User-Agent", HTTP_USER_AGENT)
             setRequestProperty("Accept", "application/json")
         }
         try {
@@ -1536,36 +1667,42 @@ class BrowserActivity : Activity() {
         }
         val tab = tabs.getOrNull(activeTab) ?: run { addTab(); tabs[activeTab] }
         applyTabChrome(tab)
-        val web = tab.webView ?: createWebView(tab)
+        address.clearFocus()
+        openUrl(tab, url)
+        updateTabsButton()
+    }
+
+    // Loads a page in the tab's existing GeckoSession, so its back history and the pages
+    // cached in it survive: going back restores a page instead of re-downloading it.
+    private fun openUrl(tab: BrowserTab, url: String) {
         tab.previousUrl = tab.url
         tab.url = url
         tab.title = Uri.parse(url).host ?: url
+        val view = tab.view ?: createTabView(tab)
+        tab.session?.setActive(activityResumed)
         pageArea.removeAllViews()
-        pageArea.addView(web, FrameLayout.LayoutParams(-1, -1))
+        pageArea.addView(view, FrameLayout.LayoutParams(-1, -1))
         syncAddress(url)
-        address.clearFocus()
-        installPageRules(tab, url)
         showToolbar()
         progress.visibility = View.VISIBLE
         progress.progress = 0
-        web.loadUrl(url)
-        updateTabsButton()
+        tab.session?.loadUri(url)
     }
 
     private fun showHome() {
         hideSuggestions()
         val tab = tabs.getOrNull(activeTab) ?: return
-        tab.startScript?.remove()
-        tab.startScript = null
-        tab.documentStartReady = false
-        tab.webView?.stopLoading()
+        tab.session?.stop()
         tab.url = ""
+        tab.canGoBack = false
+        tab.canGoForward = false
+        tab.scrollY = 0
         renderActiveTab()
     }
 
     private fun goBack() {
-        val web = tabs.getOrNull(activeTab)?.webView
-        if (web?.canGoBack() == true) web.goBack() else showHome()
+        val tab = tabs.getOrNull(activeTab)
+        if (tab?.canGoBack == true) tab.session?.goBack() else showHome()
     }
 
     private fun attachScrollHide(view: View) {
@@ -1595,7 +1732,7 @@ class BrowserActivity : Activity() {
     private fun showToolbar() = setToolbarHidden(false)
 
     private fun applyToolbarDelta(delta: Int) {
-        if (topBarHeight == 0 || toolbarAnimating || fullscreenHolder != null) return
+        if (topBarHeight == 0 || toolbarAnimating || pageFullscreen) return
         if (pageImmersive || !::address.isInitialized || address.hasFocus()) return
         if (delta == 0) return
         hideAccum = (hideAccum + delta).coerceIn(-dp(160), dp(160))
@@ -1606,24 +1743,13 @@ class BrowserActivity : Activity() {
         }
     }
 
-    private fun setPageImmersive(active: Boolean) {
-        if (pageImmersive == active) return
-        pageImmersive = active
-        if (active) {
-            hideAccum = 0
-            hideToolbar()
-        } else {
-            showToolbar()
-        }
-    }
-
     private fun hideToolbar() {
         if (::address.isInitialized && address.hasFocus()) return
         setToolbarHidden(true)
     }
 
     private fun setToolbarHidden(hidden: Boolean) {
-        if (fullscreenHolder != null) return
+        if (pageFullscreen) return
         if (toolbarHidden == hidden || topBarHeight == 0) return
         val page = pageArea.getChildAt(0) ?: return
         toolbarHidden = hidden
@@ -1805,18 +1931,34 @@ class BrowserActivity : Activity() {
 
     private fun closeTab(index: Int) {
         if (tabs.size <= 1) {
-            val tab = tabs[0]
-            tab.startScript?.remove()
-            tab.webView?.let { pageArea.removeView(it); it.stopLoading(); it.destroy() }
+            disposeTab(tabs[0])
             tabs[0] = BrowserTab()
             activeTab = 0
         } else {
-            val removed = tabs.removeAt(index)
-            removed.startScript?.remove()
-            removed.webView?.let { pageArea.removeView(it); it.stopLoading(); it.destroy() }
+            disposeTab(tabs.removeAt(index))
             activeTab = activeTab.coerceAtMost(tabs.lastIndex)
         }
         renderActiveTab()
+    }
+
+    private fun disposeTab(tab: BrowserTab) {
+        tab.view?.let { view ->
+            pageArea.removeView(view)
+            try {
+                view.releaseSession()
+            } catch (_: Throwable) {
+            }
+        }
+        tab.view = null
+        val session = tab.session
+        tab.session = null
+        if (session != null) {
+            try {
+                session.stop()
+                session.close()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun showSidebar() {
@@ -1873,6 +2015,8 @@ class BrowserActivity : Activity() {
             setOnCheckedChangeListener { _, checked ->
                 blockerEnabled = checked
                 prefs.edit().putBoolean(KEY_BLOCKING, checked).apply()
+                tabs.forEach { tab -> tab.session?.settings?.setUseTrackingProtection(checked) }
+                tabs.getOrNull(activeTab)?.takeIf { it.url.isNotBlank() }?.session?.reload()
                 Toast.makeText(
                     this@BrowserActivity,
                     if (checked) "Ad blocking on" else "Ad blocking off",
@@ -2457,8 +2601,29 @@ class BrowserActivity : Activity() {
         val declared = entry.mimeType?.trim()?.lowercase(Locale.ROOT)
             ?.takeIf { it.isNotBlank() && it != "application/octet-stream" && it != "binary/octet-stream" }
         if (declared != null) return declared
-        val extension = entry.title.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "*/*"
+        return java.net.URLConnection.guessContentTypeFromName(entry.title) ?: "*/*"
+    }
+
+    private fun guessDownloadFileName(url: String, disposition: String?, mimeType: String?): String {
+        val fromDisposition = Regex("(?i)filename\\*?=(?:UTF-8'')?\\\"?([^;\\\"]+)")
+            .find(disposition.orEmpty())?.groupValues?.getOrNull(1)?.trim()?.let(Uri::decode)
+        val pathName = Uri.parse(url).lastPathSegment?.takeIf { it.isNotBlank() }
+        val name = fromDisposition ?: pathName ?: "download"
+        if (name.contains('.')) return name
+        val extension = when (mimeType?.substringBefore(';')?.lowercase(Locale.ROOT)) {
+            "application/pdf" -> "pdf"
+            "application/zip" -> "zip"
+            "application/json" -> "json"
+            "text/plain" -> "txt"
+            "text/html" -> "html"
+            "image/jpeg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "audio/mpeg" -> "mp3"
+            "video/mp4" -> "mp4"
+            else -> "bin"
+        }
+        return "$name.$extension"
     }
 
     private fun mediaStoreDownloadUri(entry: DownloadInfo): Uri? {
@@ -2579,14 +2744,13 @@ class BrowserActivity : Activity() {
 
     private fun reloadForUserScripts() {
         val tab = tabs.getOrNull(activeTab) ?: return
-        val web = tab.webView ?: return
+        val session = tab.session ?: return
         val url = tab.url
         if (url.isBlank()) {
             renderActiveTab()
             return
         }
-        installPageRules(tab, url)
-        web.reload()
+        session.reload()
     }
 
     private fun isUserScriptActive(script: UserScript, url: String): Boolean {
@@ -2691,7 +2855,7 @@ class BrowserActivity : Activity() {
                 connectTimeout = 15000
                 readTimeout = 15000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", browserUserAgent)
+                setRequestProperty("User-Agent", HTTP_USER_AGENT)
                 setRequestProperty("Accept", "*/*")
             }
             try {
@@ -3095,12 +3259,18 @@ class BrowserActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Clear browsing data")
             .setMessage("Clear cached pages, cookies, and history stored by this browser?")
             .setPositiveButton("Clear") { _, _ ->
-                tabs.forEach { it.webView?.clearHistory(); it.webView?.clearCache(true) }
-                CookieManager.getInstance().removeAllCookies(null)
-                CookieManager.getInstance().flush()
                 clearHistory()
                 prefs.edit().remove(KEY_RECENT_SEARCHES).apply()
-                Toast.makeText(this, "Browsing data cleared", Toast.LENGTH_SHORT).show()
+                tabs.forEach { tab -> disposeTab(tab) }
+                ensureRuntime().storageController
+                    .clearData(StorageController.ClearFlags.ALL)
+                    .accept({
+                        renderActiveTab()
+                        Toast.makeText(this, "Browsing data cleared", Toast.LENGTH_SHORT).show()
+                    }, {
+                        renderActiveTab()
+                        Toast.makeText(this, "Some browsing data could not be cleared", Toast.LENGTH_SHORT).show()
+                    })
             }
             .setNegativeButton("Cancel", null).show()
     }
@@ -3162,34 +3332,15 @@ class BrowserActivity : Activity() {
 
     override fun onPause() {
         if (!standaloneMode) saveSession()
+        activityResumed = false
+        tabs.forEach { it.session?.setActive(false) }
         super.onPause()
     }
 
-    inner class PlaybackBridge {
-        @JavascriptInterface
-        fun setPlaying(playing: Boolean) {
-            runOnUiThread { onPlaybackChanged(playing) }
-        }
-    }
-
-    inner class DownloadBridge {
-        @JavascriptInterface
-        fun start(url: String?, name: String?) {
-            if (url.isNullOrBlank()) return
-            runOnUiThread { startDownload(url, null, null, null, name) }
-        }
-    }
-
-    inner class ChromeBridge {
-        @JavascriptInterface
-        fun onScrollDelta(delta: Double) {
-            runOnUiThread { applyToolbarDelta(delta.toInt()) }
-        }
-
-        @JavascriptInterface
-        fun setImmersive(active: Boolean) {
-            runOnUiThread { setPageImmersive(active) }
-        }
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+        tabs.forEachIndexed { index, tab -> tab.session?.setActive(index == activeTab) }
     }
 
     private fun onPlaybackChanged(playing: Boolean) {
@@ -3494,12 +3645,11 @@ class BrowserActivity : Activity() {
         return output
     }
 
-    private fun enterFullscreen(view: View, callback: WebChromeClient.CustomViewCallback?) {
-        if (fullscreenHolder != null) {
-            callback?.onCustomViewHidden()
-            return
-        }
-        fullscreenCallback = callback
+    // Gecko renders fullscreen content itself, so the activity only has to drop its chrome
+    // and go immersive while the page is fullscreen.
+    private fun enterFullscreen() {
+        if (pageFullscreen) return
+        pageFullscreen = true
         toolbarAnimator?.cancel()
         toolbarAnimating = false
         toolbarHidden = false
@@ -3509,13 +3659,6 @@ class BrowserActivity : Activity() {
         topBar.translationY = 0f
         pageArea.setPadding(0, 0, 0, 0)
         pageArea.getChildAt(0)?.translationY = 0f
-        val holder = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-            keepScreenOn = true
-        }
-        holder.addView(view, FrameLayout.LayoutParams(-1, -1))
-        root.addView(holder, FrameLayout.LayoutParams(-1, -1))
-        fullscreenHolder = holder
         // Fullscreen video is always landscape, whatever the video's shape. The sensor only
         // decides which landscape side is upright, so it can't flip upside down.
         fullscreenOrientation = requestedOrientation
@@ -3535,24 +3678,12 @@ class BrowserActivity : Activity() {
     }
 
     private fun exitFullscreen() {
-        if (fullscreenHolder == null) return
-        val callback = fullscreenCallback
-        fullscreenCallback = null
         cleanupFullscreen()
-        try {
-            callback?.onCustomViewHidden()
-        } catch (_: Throwable) {
-        }
     }
 
     private fun cleanupFullscreen() {
-        val holder = fullscreenHolder ?: return
-        fullscreenHolder = null
-        fullscreenCallback = null
-        try {
-            root.removeView(holder)
-        } catch (_: Throwable) {
-        }
+        if (!pageFullscreen) return
+        pageFullscreen = false
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         try {
             requestedOrientation = fullscreenOrientation
@@ -3620,13 +3751,13 @@ class BrowserActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (fullscreenHolder != null) {
+        if (pageFullscreen) {
             exitFullscreen()
             return
         }
         if (standaloneMode) {
-            val web = tabs.getOrNull(activeTab)?.webView
-            if (web?.canGoBack() == true) web.goBack() else finish()
+            val tab = tabs.getOrNull(activeTab)
+            if (tab?.canGoBack == true) tab.session?.goBack() else finish()
             return
         }
         if (searchMode) {
@@ -3639,9 +3770,9 @@ class BrowserActivity : Activity() {
             hideOverlay(overlay)
             return
         }
-        val web = tabs.getOrNull(activeTab)?.webView
+        val tab = tabs.getOrNull(activeTab)
         when {
-            web?.canGoBack() == true -> web.goBack()
+            tab?.canGoBack == true -> tab.session?.goBack()
             tabs.size > 1 -> closeTab(activeTab)
             else -> showHome()
         }
@@ -3654,15 +3785,20 @@ class BrowserActivity : Activity() {
             stopService(Intent(this, PlaybackService::class.java))
         } catch (_: Throwable) {
         }
-        tabs.forEach { tab ->
-            tab.startScript?.remove()
-            tab.webView?.stopLoading()
-            tab.webView?.destroy()
-        }
+        tabs.forEach { tab -> disposeTab(tab) }
         super.onDestroy()
     }
 
     private companion object {
+        // One Gecko runtime is shared by every session in the process.
+        private var runtime: GeckoRuntime? = null
+
+        @Volatile
+        private var filtersReady = false
+
+        const val GECKO_EXTENSION_ID = "uniq-browser@uniqbrowser.app"
+        const val NATIVE_APP = "uniq"
+
         const val KEY_ENGINE = "search_engine"
         const val KEY_TABS = "open_tabs"
         const val KEY_ACTIVE_TAB = "active_tab"

@@ -58,7 +58,7 @@ jobs:
       - name: Build release APK
         run: gradle :app:assembleRelease
 
-      - name: Sign release APK with a temporary key
+      - name: Sign every split release APK with a temporary key
         run: |
           set -euo pipefail
           signing_key="$RUNNER_TEMP/uniq-browser-temporary.p12"
@@ -68,51 +68,58 @@ jobs:
             -storepass "$signing_password" -keypass "$signing_password" \
             -alias uniq-browser -keyalg RSA -keysize 2048 -validity 3650 \
             -dname "CN=Uniq Browser Temporary Release,O=Uniq Browser,C=US"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
-            --ks "$signing_key" --ks-key-alias uniq-browser \
-            --ks-pass "pass:$signing_password" --key-pass "pass:$signing_password" \
-            --out app/build/outputs/apk/release/app-release.apk \
-            app/build/outputs/apk/release/app-release-unsigned.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs \
-            app/build/outputs/apk/release/app-release.apk
+          mkdir -p "$RUNNER_TEMP/signed"
+          for abi in arm64-v8a armeabi-v7a; do
+            unsigned="app/build/outputs/apk/release/app-${abi}-release-unsigned.apk"
+            signed="app/build/outputs/apk/release/app-${abi}-release.apk"
+            test -s "$unsigned"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
+              --ks "$signing_key" --ks-key-alias uniq-browser \
+              --ks-pass "pass:$signing_password" --key-pass "pass:$signing_password" \
+              --out "$signed" "$unsigned"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$signed"
+            cp "$signed" "$RUNNER_TEMP/signed/uniq-browser-${abi}.apk"
+          done
           rm -f "$signing_key"
+          ls -l "$RUNNER_TEMP/signed"
 
-      - name: Publish the signed APK as a GitHub Release asset
+      - name: Publish the signed split APKs as GitHub Release assets
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          apk="app/build/outputs/apk/release/app-release.apk"
-          test -s "$apk"
           tag="latest-apk"
-          asset="$RUNNER_TEMP/uniq-browser.apk"
-          cp "$apk" "$asset"
-          # One fixed tag keeps a single download URL that always serves the newest build.
+          # One fixed tag keeps stable download URLs that always serve the newest build.
           gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
-          gh release create "$tag" "$asset" \
+          gh release create "$tag" \
+            "$RUNNER_TEMP/signed/uniq-browser-arm64-v8a.apk" \
+            "$RUNNER_TEMP/signed/uniq-browser-armeabi-v7a.apk" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Uniq Browser — latest APK" \
-            --notes "Build ${GITHUB_RUN_NUMBER} from ${GITHUB_SHA:0:7}. Signed with a temporary per-run key: uninstall an existing install before updating." \
+            --title "Uniq Browser — latest APKs" \
+            --notes "Build ${GITHUB_RUN_NUMBER} from ${GITHUB_SHA:0:7}. Separate arm64-v8a and armeabi-v7a APKs, no universal build. Signed with a temporary per-run key: uninstall an existing install before updating." \
             --prerelease \
             --target "$GITHUB_SHA"
-          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/uniq-browser.apk"
-          echo "APK_URL=$url" >> "$GITHUB_ENV"
-          echo "### Signed APK download" >> "$GITHUB_STEP_SUMMARY"
-          echo "$url" >> "$GITHUB_STEP_SUMMARY"
-          echo "Download URL: $url"
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
+          echo "APK_URL_ARM64=$base/uniq-browser-arm64-v8a.apk" >> "$GITHUB_ENV"
+          echo "APK_URL_ARM32=$base/uniq-browser-armeabi-v7a.apk" >> "$GITHUB_ENV"
+          echo "### Signed APK downloads" >> "$GITHUB_STEP_SUMMARY"
+          echo "arm64-v8a: $base/uniq-browser-arm64-v8a.apk" >> "$GITHUB_STEP_SUMMARY"
+          echo "armeabi-v7a: $base/uniq-browser-armeabi-v7a.apk" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Assemble the download page
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: |
           set -euo pipefail
-          apk="app/build/outputs/apk/release/app-release.apk"
-          test -s "$apk"
+          arm64="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
+          arm32="app/build/outputs/apk/release/app-armeabi-v7a-release.apk"
+          test -s "$arm64"
+          test -s "$arm32"
           mkdir -p public
           cp site/index.html public/index.html
           cp app/src/main/res/mipmap-xxxhdpi/ic_launcher.png public/icon.png
           cat > public/build.json <<EOF
-          {"run": ${GITHUB_RUN_NUMBER}, "sha": "${GITHUB_SHA:0:7}", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "size": $(stat -c%s "$apk"), "url": "${APK_URL}"}
+          {"run": ${GITHUB_RUN_NUMBER}, "sha": "${GITHUB_SHA:0:7}", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "arm64Size": $(stat -c%s "$arm64"), "arm32Size": $(stat -c%s "$arm32"), "arm64Url": "${APK_URL_ARM64}", "arm32Url": "${APK_URL_ARM32}"}
           EOF
           cat public/build.json
 
