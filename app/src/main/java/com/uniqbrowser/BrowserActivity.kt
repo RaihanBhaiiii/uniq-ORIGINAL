@@ -123,7 +123,7 @@ class BrowserActivity : Activity() {
         var webView: WebView? = null,
         var startScript: ScriptHandler? = null,
         var documentStartReady: Boolean = false,
-        val scrollByUrl: MutableMap<String, Int> = HashMap<>(),
+        val scrollByUrl: MutableMap<String, Int> = HashMap(),
         var icon: Bitmap? = null,
         val incognito: Boolean = false
     )
