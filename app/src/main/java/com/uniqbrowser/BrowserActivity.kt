@@ -123,6 +123,7 @@ class BrowserActivity : Activity() {
         var webView: WebView? = null,
         var startScript: ScriptHandler? = null,
         var documentStartReady: Boolean = false,
+        val scrollByUrl: MutableMap<String, Int> = HashMap<>(),
         var icon: Bitmap? = null,
         val incognito: Boolean = false
     )
@@ -626,6 +627,7 @@ class BrowserActivity : Activity() {
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             if (tab.incognito) settings.cacheMode = WebSettings.LOAD_NO_CACHE
             if (Build.VERSION.SDK_INT >= 26) settings.safeBrowsingEnabled = true
+            enableBackForwardCache(this)
             addJavascriptInterface(PlaybackBridge(), "UniqPlayback")
             addJavascriptInterface(ChromeBridge(), "UniqChrome")
             addJavascriptInterface(DownloadBridge(), "UniqDownload")
@@ -662,6 +664,7 @@ class BrowserActivity : Activity() {
                     val target = request.url.toString()
                     if (target.startsWith("http://") || target.startsWith("https://")) {
                         if (request.isForMainFrame) {
+                            rememberScroll(tab, view?.scrollY ?: 0)
                             tab.previousUrl = tab.url
                             tab.url = target
                         }
@@ -703,6 +706,12 @@ class BrowserActivity : Activity() {
                     super.onPageFinished(view, url)
                     this@BrowserActivity.progress.visibility = View.GONE
                     hideRefreshIndicator()
+                    // Coming back to a page that had to be loaded again: put the reader where
+                    // they left it instead of at the top of the site.
+                    val savedScroll = url?.let { tab.scrollByUrl.remove(it) }
+                    if (view != null && savedScroll != null && savedScroll > 0) {
+                        view.post { view.scrollTo(0, savedScroll) }
+                    }
                     if (url != null) injectPageRules(view, url)
                     if (url != null && !tab.incognito) recordHistory(url, tab.title)
                 }
@@ -736,6 +745,28 @@ class BrowserActivity : Activity() {
                 startDownload(url, userAgent, contentDisposition, mimeType)
             }
         }.also { tab.webView = it }
+    }
+
+    // WebView only keeps pages alive for Back when the app asks for it; without this, going
+    // back to the page a link came from loads that whole site again. Reflection is used because
+    // the API is still marked experimental in androidx.webkit: an older WebView simply skips it.
+    private fun enableBackForwardCache(web: WebView) {
+        try {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.BACK_FORWARD_CACHE)) return
+            WebSettingsCompat::class.java.getMethod(
+                "setBackForwardCacheEnabled",
+                WebSettings::class.java,
+                Boolean::class.javaPrimitiveType!!
+            ).invoke(null, web.settings, true)
+        } catch (_: Throwable) {
+        }
+    }
+
+    // Remembers where each page was scrolled to. A page that could not stay in the
+    // back-forward cache is loaded again, and this returns the user to the same spot.
+    private fun rememberScroll(tab: BrowserTab, scrollY: Int) {
+        if (tab.url.isBlank()) return
+        if (scrollY > 0) tab.scrollByUrl[tab.url] = scrollY else tab.scrollByUrl.remove(tab.url)
     }
 
     private fun applyDesktopSiteMode(web: WebView) {
@@ -1573,8 +1604,11 @@ class BrowserActivity : Activity() {
     }
 
     private fun goBack() {
-        val web = tabs.getOrNull(activeTab)?.webView
-        if (web?.canGoBack() == true) web.goBack() else showHome()
+        val tab = tabs.getOrNull(activeTab) ?: return showHome()
+        val web = tab.webView ?: return showHome()
+        if (!web.canGoBack()) return showHome()
+        rememberScroll(tab, web.scrollY)
+        web.goBack()
     }
 
     private fun attachScrollHide(view: View) {
@@ -3641,8 +3675,14 @@ class BrowserActivity : Activity() {
             return
         }
         if (standaloneMode) {
-            val web = tabs.getOrNull(activeTab)?.webView
-            if (web?.canGoBack() == true) web.goBack() else finish()
+            val tab = tabs.getOrNull(activeTab)
+            val web = tab?.webView
+            if (tab != null && web?.canGoBack() == true) {
+                rememberScroll(tab, web.scrollY)
+                web.goBack()
+            } else {
+                finish()
+            }
             return
         }
         if (searchMode) {
@@ -3657,7 +3697,7 @@ class BrowserActivity : Activity() {
         }
         val web = tabs.getOrNull(activeTab)?.webView
         when {
-            web?.canGoBack() == true -> web.goBack()
+            web?.canGoBack() == true -> goBack()
             tabs.size > 1 -> closeTab(activeTab)
             else -> showHome()
         }
