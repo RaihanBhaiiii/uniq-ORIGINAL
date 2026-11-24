@@ -66,14 +66,6 @@
   }
   .btn:hover { background: var(--blue-dark); }
   .btn:active { transform: translateY(1px); }
-  .btn.secondary {
-    background: transparent;
-    color: var(--blue);
-    border: 1px solid var(--blue);
-    box-shadow: none;
-    margin-top: 12px;
-  }
-  .btn.secondary:hover { background: rgba(11, 79, 212, .08); }
   .meta {
     margin: 12px 2px 0;
     font-size: 13px;
@@ -120,56 +112,28 @@
   <h1>Uniq Browser</h1>
   <p class="tag">A fast, private, ad-blocking Android browser.</p>
 
-  <a class="btn" id="download-arm64" href="https://github.com/RaihanBhaiiii/uniq-ORIGINAL/releases/download/latest-apk/uniq-browser-arm64-v8a.apk">Download for 64-bit ARM</a>
+  <a class="btn" href="https://github.com/RaihanBhaiiii/uniq-ORIGINAL/releases/download/latest-apk/uniq-browser.apk">Download the latest APK</a>
   <p class="meta" id="meta">Signed release build</p>
-
-  <a class="btn secondary" id="download-arm32" href="https://github.com/RaihanBhaiiii/uniq-ORIGINAL/releases/download/latest-apk/uniq-browser-armeabi-v7a.apk">Download for 32-bit ARM</a>
-  <p class="meta" id="meta-arm32">Use this only on older 32-bit devices</p>
-
-  <section class="card">
-    <h2>Which file do I download?</h2>
-    <ol>
-      <li><strong>Almost everyone needs the 64-bit ARM file</strong> (<code>uniq-browser-arm64-v8a.apk</code>). Every 64-bit Android phone, including Android 7, 8 and 9 devices, uses it.</li>
-      <li>Take the 32-bit ARM file (<code>uniq-browser-armeabi-v7a.apk</code>) only if the 64-bit APK is rejected with <code>INSTALL_FAILED_NO_MATCHING_ABIS</code> or your phone is an older 32-bit-only device.</li>
-      <li>Expect a big file either way. The engine is a single ~140 MB native library that is stored compressed in the APK and unpacked at install, so the download is much larger than a WebView browser's.</li>
-      <li>There is deliberately <strong>no universal APK</strong>. The browser engine is bundled per architecture, so shipping both would double the download for nothing.</li>
-    </ol>
-  </section>
 
   <section class="card">
     <h2>How to install</h2>
     <ol>
-      <li><strong>Uninstall the old Uniq Browser first</strong> if you have one, including the old WebView-based build. The engine changed and the signing key is new, so Android refuses to install over it.</li>
-      <li>Free up about <strong>300 MB</strong> of storage. The download itself is roughly 60-90 MB because it carries the bundled browser engine, and Android unpacks the engine once during install, so the installed app needs more space than the APK.</li>
-      <li>Tap a download button above and wait for the APK to finish saving.</li>
-      <li>Open it from your <strong>Downloads</strong> or <strong>Files</strong> app, or from the download notification.</li>
-      <li>When Android blocks the install, allow <strong>Install unknown apps</strong> for the app you are installing from (Chrome, Files, or whatever opened the APK), then tap Install anyway.</li>
-      <li>Play Protect may warn that the app was not scanned because it is not from the Play Store. Choose <strong>Install anyway</strong> / <strong>More details → Install anyway</strong>.</li>
-      <li>Open Uniq Browser. The first launch is slower while the engine starts; after that it opens normally.</li>
+      <li>Tap the download button and wait for the APK to finish saving.</li>
+      <li>Open the file from your Downloads or Files app.</li>
+      <li>If Android asks, allow your browser or file manager to install unknown apps.</li>
+      <li>Open Uniq Browser and start browsing.</li>
     </ol>
   </section>
 
   <section class="card warn">
-    <p><strong>Updating:</strong> each build is signed with a temporary key, so a new APK cannot update an old install. Uninstall the previous Uniq Browser build first, then install the new one. Your bookmarks and history stay inside the app, so they are lost by an uninstall - export anything you want to keep.</p>
+    <p><strong>Updating:</strong> each build is signed with a temporary key, so a new APK cannot update an old install. Uninstall the previous Uniq Browser build first, then install the new one.</p>
   </section>
 
   <section class="card">
     <h2>Requirements</h2>
     <ul>
-      <li><strong>Android 7.0 (API 24) or newer</strong>, including Android 7, 8, 9, 10, 11, 12, 13, 14 and 15.</li>
-      <li>An ARM phone (practically every Android phone). Choose the 64-bit download first, the 32-bit one only if needed.</li>
-      <li>Around 300 MB free storage: 60-90 MB for the download, plus the unpacked engine that Android creates on install.</li>
-      <li>This build renders pages with the <strong>Gecko 143 engine</strong> instead of the old Android WebView, which is what fixes sites that loaded broken or blank in the old version.</li>
-    </ul>
-  </section>
-
-  <section class="card">
-    <h2>What you get</h2>
-    <ul>
-      <li>Gecko engine, so modern sites render the way they do in Firefox instead of the stale WebView on old phones.</li>
-      <li>Built-in ad and tracker blocking, turned on by default, switchable in Settings.</li>
-      <li>One Gecko session per tab, so Back restores the cached page instead of reloading it, and popup/<code>target="_blank"</code> links stay in the same tab.</li>
-      <li>Tabs, history, bookmarks, private tabs, desktop mode, downloads, background audio and fullscreen video.</li>
+      <li>Android 7.0 (API 24) or newer.</li>
+      <li>32-bit or 64-bit ARM device (<code>armeabi-v7a</code>, <code>arm64-v8a</code>).</li>
     </ul>
   </section>
 
@@ -182,25 +146,17 @@
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (info) {
       if (!info) return;
-      if (info.arm64Url) document.getElementById('download-arm64').href = info.arm64Url;
-      if (info.arm32Url) document.getElementById('download-arm32').href = info.arm32Url;
+      var mb = (info.size / (1024 * 1024)).toFixed(1);
       var when = new Date(info.built);
-      var date = isNaN(when) ? '' : when.toISOString().slice(0, 10);
-      var arm64 = document.getElementById('meta');
-      if (info.arm64Size) {
-        arm64.textContent = [
-          'Build #' + info.run,
-          'commit ' + info.sha,
-          (info.arm64Size / (1024 * 1024)).toFixed(1) + ' MB',
-          date
-        ].filter(Boolean).join(' · ');
-      }
-      if (info.arm32Size) {
-        document.getElementById('meta-arm32').textContent =
-          'Build #' + info.run + ' · ' + (info.arm32Size / (1024 * 1024)).toFixed(1) + ' MB';
-      }
+      var parts = [
+        'Build #' + info.run,
+        'commit ' + info.sha,
+        mb + ' MB',
+        isNaN(when) ? '' : when.toISOString().slice(0, 10)
+      ].filter(Boolean);
+      document.getElementById('meta').textContent = parts.join(' · ');
     })
-    .catch(function () { /* keep the static labels */ });
+    .catch(function () { /* keep the static label */ });
 </script>
 </body>
 </html>
