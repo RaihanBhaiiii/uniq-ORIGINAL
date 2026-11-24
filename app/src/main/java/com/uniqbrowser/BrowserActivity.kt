@@ -167,6 +167,7 @@ class BrowserActivity : Activity() {
     private var toolbarAnimator: ValueAnimator? = null
     private var toolbarAnimating = false
     private var hideAccum = 0
+    private var ignoreTopReset = false
     private var activeOverlay: View? = null
 
     private var refreshIndicator: View? = null
@@ -681,8 +682,16 @@ class BrowserActivity : Activity() {
                         tab.title = Uri.parse(url).host ?: url
                         if (tabs.getOrNull(activeTab) === tab) {
                             syncAddress(url)
+                            // Chrome stays the way the user left it: following a link while
+                            // the bar was scrolled away must not bring it back. Only leaving
+                            // a page that forced immersive mode restores it.
+                            val wasImmersive = pageImmersive
                             pageImmersive = false
-                            showToolbar()
+                            hideAccum = 0
+                            // The new document starts at scroll offset 0; that reset is not
+                            // an upward scroll gesture, so it must not reveal the bar either.
+                            ignoreTopReset = true
+                            if (wasImmersive) showToolbar()
                             this@BrowserActivity.progress.visibility = View.VISIBLE
                             this@BrowserActivity.progress.progress = 8
                             installPageRules(tab, url)
@@ -1571,6 +1580,13 @@ class BrowserActivity : Activity() {
     private fun attachScrollHide(view: View) {
         view.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
             if (topBarHeight == 0 || toolbarAnimating) return@setOnScrollChangeListener
+            if (ignoreTopReset) {
+                ignoreTopReset = false
+                if (scrollY <= 0) {
+                    hideAccum = 0
+                    return@setOnScrollChangeListener
+                }
+            }
             if (::address.isInitialized && address.hasFocus()) {
                 hideAccum = 0
                 showToolbar()
