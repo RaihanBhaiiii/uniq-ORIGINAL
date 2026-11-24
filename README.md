@@ -6,9 +6,9 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 
 - Android 7.0 / API 24 minimum.
 - Chrome-style top toolbar only: home, address/search bar, new tab, tab-count box, and a settings button that opens the sidebar directly, with a hairline divider under it. No bottom navigation bar, no overflow popup menu. Back uses the system back button and gesture.
-- The toolbar hides while scrolling down and returns when scrolling up, near the top of a page, or when the address bar is focused. The page viewport and the bar move together, so pages no longer jitter or jump while the bar collapses.
+- The toolbar hides while scrolling down and returns when scrolling up, near the top of a page, or when the address bar is focused. Following a link, tapping Back/Forward, or a page finishing loading keeps the bar exactly as you left it, so a hidden bar stays hidden until you scroll up or use the address bar. The page viewport and the bar move together, so pages no longer jitter or jump while the bar collapses.
 - Pull down at the top of a page to reload, with a floating refresh spinner; release past the threshold and the page reloads.
-- Every tab keeps a live Gecko session, so its history and cached pages survive in-page navigation: Back restores the previous page instead of downloading it again, and popup windows are dropped instead of replacing the page you were on.
+- Every tab keeps a live Gecko session, so its history and cached pages survive in-page navigation: Back restores the previous page instead of downloading it again, and popup/`target="_blank"` links load in that same tab so one history stays per tab.
 - Home screen shows the Uniq mark and name plus shortcuts; the tab switcher lists open and incognito tabs.
 - Settings sidebar with an ad-blocking switch, a default search-engine picker (Google, DuckDuckGo, Bing, Brave Search, Startpage), a dark-mode choice (system, light, dark), incognito tabs that never reach history or the restored session, a history list with per-entry reopening and clearing, a downloads shortcut, and clear-browsing-data. Search engine and theme are remembered across launches. Blocked-request totals are not shown in the UI.
 - Downloads are handed to the Android DownloadManager and saved to the public Downloads folder, with a notification when finished.
@@ -26,7 +26,7 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 
 The GitHub Actions workflow runs the Rust blocker smoke test, builds the native Android libraries, assembles the per-architecture release APKs, and signs and verifies each one with a newly generated temporary key. Main-branch pushes and manual runs publish both APKs as private GitHub Release assets; pull-request runs build and test without publishing. The download links are written to the Actions run summary and require access to this private repository. Main-branch runs also deploy the download page to GitHub Pages; Pages must be enabled for the repository with **Source: GitHub Actions**, and on a private repository that needs a plan that supports private Pages. The smoke test loads the same bundled Brave filter snapshot used by the app and checks that a known `doubleclick.net` ad request on a matching publisher page is blocked.
 
-For a local Android build, use JDK 17, Android SDK platform 36, NDK 27.2.12479018, Rust stable, and `cargo-ndk`. Gradle also needs Mozilla's Maven repository for GeckoView, which [`settings.gradle.kts`](settings.gradle.kts) already declares.
+For a local Android build, use JDK 17, Android SDK platform 35, NDK 27.2.12479018, Rust stable, and `cargo-ndk`. Gradle also needs Mozilla's Maven repository for GeckoView, which [`settings.gradle.kts`](settings.gradle.kts) already declares.
 
 ```sh
 cargo test --manifest-path native-adblock/Cargo.toml --test blocking_smoke

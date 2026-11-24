@@ -742,8 +742,12 @@ class BrowserActivity : Activity() {
                 tab.title = Uri.parse(url).host ?: url
                 if (tabs.getOrNull(activeTab) === tab) {
                     syncAddress(url)
+                    // Chrome stays the way the user left it: following a link while the bar
+                    // was scrolled away must not bring it back. Only leaving a page that
+                    // forced immersive mode restores it.
+                    val wasImmersive = pageImmersive
                     pageImmersive = false
-                    showToolbar()
+                    if (wasImmersive) showToolbar()
                 }
             }
 
@@ -821,8 +825,10 @@ class BrowserActivity : Activity() {
                 tab.scrollY = 0
                 if (tabs.getOrNull(activeTab) === tab) {
                     syncAddress(url)
+                    val wasImmersive = pageImmersive
                     pageImmersive = false
-                    showToolbar()
+                    hideAccum = 0
+                    if (wasImmersive) showToolbar()
                     progress.visibility = View.VISIBLE
                     progress.progress = 8
                 }
@@ -846,9 +852,13 @@ class BrowserActivity : Activity() {
         })
         session.setScrollDelegate(object : GeckoSession.ScrollDelegate {
             override fun onScrollChanged(session: GeckoSession, scrollX: Int, scrollY: Int) {
+                // A freshly loaded page drops its scroll offset back to zero. That jump is not
+                // an upward scroll gesture, so it must not reveal the toolbar.
+                val jumpToTop = scrollY <= 0 && tab.scrollY > 0
                 val delta = scrollY - tab.scrollY
                 tab.scrollY = scrollY
                 if (tabs.getOrNull(activeTab) !== tab) return
+                if (jumpToTop) return
                 applyToolbarDelta(delta)
             }
         })
@@ -1667,6 +1677,9 @@ class BrowserActivity : Activity() {
         }
         val tab = tabs.getOrNull(activeTab) ?: run { addTab(); tabs[activeTab] }
         applyTabChrome(tab)
+        // Navigating from the address bar, a bookmark or history is a deliberate chrome
+        // action, so the bar comes back for it.
+        showToolbar()
         address.clearFocus()
         openUrl(tab, url)
         updateTabsButton()
@@ -1683,7 +1696,6 @@ class BrowserActivity : Activity() {
         pageArea.removeAllViews()
         pageArea.addView(view, FrameLayout.LayoutParams(-1, -1))
         syncAddress(url)
-        showToolbar()
         progress.visibility = View.VISIBLE
         progress.progress = 0
         tab.session?.loadUri(url)
