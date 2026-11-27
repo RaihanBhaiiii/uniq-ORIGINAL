@@ -50,8 +50,10 @@ import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
+import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -125,7 +127,9 @@ class BrowserActivity : Activity() {
         var documentStartReady: Boolean = false,
         val scrollByUrl: MutableMap<String, Int> = HashMap(),
         var icon: Bitmap? = null,
-        val incognito: Boolean = false
+        val incognito: Boolean = false,
+        var group: String = "",
+        var lastActive: Long = System.currentTimeMillis()
     )
 
     private data class HistoryEntry(val title: String, val url: String, val time: Long)
@@ -147,6 +151,23 @@ class BrowserActivity : Activity() {
         val source: String,
         val matches: List<String>,
         val enabled: Boolean
+    )
+
+    // Bookmarks and reading-list items share the same shape and storage format.
+    private data class SavedPage(val title: String, val url: String, val time: Long)
+
+    private data class SavedLogin(
+        val host: String,
+        val username: String,
+        val password: String,
+        val time: Long
+    )
+
+    private data class SiteDecision(
+        val host: String,
+        val kind: String,
+        val allowed: Boolean,
+        val time: Long
     )
 
     private val tabs = mutableListOf<BrowserTab>()
@@ -186,6 +207,9 @@ class BrowserActivity : Activity() {
     private var playbackActive = false
 
     private var userScripts = mutableListOf<UserScript>()
+    private var splitView = false
+    private var pendingSitePermission: (() -> Unit)? = null
+    private var loginPromptVisible = false
 
     private lateinit var suggestPanel: LinearLayout
     private val suggestHandler = Handler(Looper.getMainLooper())
@@ -477,6 +501,7 @@ class BrowserActivity : Activity() {
     private fun addTab(incognito: Boolean = false) {
         tabs.add(BrowserTab(incognito = incognito))
         activeTab = tabs.lastIndex
+        tabs[activeTab].lastActive = System.currentTimeMillis()
         renderActiveTab()
         if (incognito) {
             Toast.makeText(this, "Incognito tab — nothing is saved to history", Toast.LENGTH_SHORT).show()
@@ -500,6 +525,27 @@ class BrowserActivity : Activity() {
             progress.visibility = View.VISIBLE
             progress.progress = 0
         }
+        // Split view stacks the active tab over the other most recently used tab.
+        val partner = splitPartner()
+        if (web != null && tab.url.isNotBlank() && partner != null) {
+            val partnerWeb = partner.webView ?: if (partner.url.isNotBlank() && blockerReady) {
+                createWebView(partner).also { created ->
+                    installPageRules(partner, partner.url)
+                    created.loadUrl(partner.url)
+                }
+            } else null
+            if (partnerWeb != null && partnerWeb !== web && partner.url.isNotBlank()) {
+                detach(web)
+                detach(partnerWeb)
+                pageArea.addView(
+                    buildSplitColumn(web, partnerWeb, tab, partner),
+                    FrameLayout.LayoutParams(-1, -1)
+                )
+                syncAddress(tab.url)
+                updateTabsButton()
+                return
+            }
+        }
         if (web == null || tab.url.isBlank()) {
             if (!standaloneMode) {
                 pageArea.addView(buildHomePanel(), FrameLayout.LayoutParams(-1, -1))
@@ -507,6 +553,7 @@ class BrowserActivity : Activity() {
                 showToolbar()
             }
         } else {
+            detach(web)
             pageArea.addView(web, FrameLayout.LayoutParams(-1, -1))
             syncAddress(tab.url)
         }
@@ -627,9 +674,11 @@ class BrowserActivity : Activity() {
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             if (tab.incognito) settings.cacheMode = WebSettings.LOAD_NO_CACHE
             if (Build.VERSION.SDK_INT >= 26) settings.safeBrowsingEnabled = true
+            settings.setGeolocationEnabled(true)
             enableBackForwardCache(this)
             addJavascriptInterface(PlaybackBridge(), "UniqPlayback")
             addJavascriptInterface(ChromeBridge(), "UniqChrome")
+            addJavascriptInterface(PasswordBridge(), "UniqPasswords")
             addJavascriptInterface(DownloadBridge(), "UniqDownload")
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
             attachScrollHide(this)
@@ -731,6 +780,22 @@ class BrowserActivity : Activity() {
 
                 override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
                     if (icon != null) tab.icon = icon
+                }
+
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    if (request == null) return
+                    handleSitePermissionRequest(tab, request)
+                }
+
+                override fun onGeolocationPermissionsShowPrompt(
+                    origin: String?,
+                    callback: GeolocationPermissions.Callback?
+                ) {
+                    if (origin == null || callback == null) {
+                        callback?.invoke(origin, false, false)
+                        return
+                    }
+                    handleGeolocationRequest(origin, callback)
                 }
 
                 override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback?) {
@@ -862,6 +927,12 @@ class BrowserActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_SITE_PERMISSION) {
+            val action = pendingSitePermission
+            pendingSitePermission = null
+            action?.invoke()
+            return
+        }
         if (requestCode != REQ_DOWNLOAD) return
         val data = pendingDownload
         pendingDownload = null
@@ -984,7 +1055,8 @@ class BrowserActivity : Activity() {
 
     private fun buildPageScript(url: String): String {
         val adblock = if (blockerReady && blockerEnabled) buildInjectionScript(url) else ""
-        return PLAYBACK_SCRIPT + "\n" + CHROME_SCRIPT + "\n" + userscriptBundle(url) + "\n" + adblock
+        return PLAYBACK_SCRIPT + "\n" + CHROME_SCRIPT + "\n" + userscriptBundle(url) +
+            "\n" + passwordScript(url) + "\n" + adblock
     }
 
     private val CHROME_SCRIPT = """
@@ -1580,7 +1652,9 @@ class BrowserActivity : Activity() {
         tab.previousUrl = tab.url
         tab.url = url
         tab.title = Uri.parse(url).host ?: url
+        tab.lastActive = System.currentTimeMillis()
         pageArea.removeAllViews()
+        detach(web)
         pageArea.addView(web, FrameLayout.LayoutParams(-1, -1))
         syncAddress(url)
         address.clearFocus()
@@ -1793,56 +1867,178 @@ class BrowserActivity : Activity() {
         })
         header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
         panel.addView(header, LinearLayout.LayoutParams(-1, -2))
-        panel.addView(TextView(this).apply {
-            text = "${tabs.size} open"
+        val search = EditText(this).apply {
+            hint = "Search tabs"
+            setHintTextColor(muted)
+            setTextColor(fg)
+            textSize = 14f
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            background = rounded(surface, dp(20))
+        }
+        panel.addView(search, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+
+        var groupFilter = ""
+        val groupRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, dp(2))
+        }
+        panel.addView(
+            android.widget.HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(groupRow)
+            },
+            LinearLayout.LayoutParams(-1, -2)
+        )
+
+        val countLabel = TextView(this).apply {
             textSize = 12f
             setTextColor(muted)
-            setPadding(0, dp(2), 0, dp(12))
-        })
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        panel.addView(countLabel, LinearLayout.LayoutParams(-1, -2))
 
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        tabs.forEachIndexed { index, tab ->
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(12), dp(6), dp(12))
-                background = rounded(if (index == activeTab) raised else surface, dp(14))
+        var renderList: () -> Unit = {}
+
+        fun refreshGroupChips() {
+            groupRow.removeAllViews()
+            val names = tabs.map { it.group }.filter { it.isNotBlank() }.distinct()
+            (listOf("") + names).forEach { name ->
+                val selected = groupFilter == name
+                groupRow.addView(TextView(this).apply {
+                    text = if (name.isEmpty()) "All tabs" else name
+                    textSize = 12f
+                    setTextColor(if (selected) Color.WHITE else fg)
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    background = rounded(if (selected) accent else surface, dp(16))
+                    isClickable = true
+                    setOnClickListener {
+                        groupFilter = name
+                        refreshGroupChips()
+                        renderList()
+                    }
+                }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
+            }
+        }
+
+        renderList = {
+            list.removeAllViews()
+            val needle = search.text.toString().trim().lowercase(Locale.ROOT)
+            val now = System.currentTimeMillis()
+            val visible = tabs.withIndex().filter { entry ->
+                val tab = entry.value
+                (groupFilter.isEmpty() || tab.group == groupFilter) &&
+                    (needle.isEmpty() ||
+                        tab.title.lowercase(Locale.ROOT).contains(needle) ||
+                        tab.url.lowercase(Locale.ROOT).contains(needle))
+            }
+            countLabel.text = if (visible.size == tabs.size) "${tabs.size} open"
+            else "${visible.size} of ${tabs.size} shown"
+            visible.forEach { entry ->
+                val index = entry.index
+                val tab = entry.value
+                val inactive = tab.url.isNotBlank() && now - tab.lastActive > INACTIVE_TAB_MS
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(12), dp(4), dp(12))
+                    background = rounded(if (index == activeTab) raised else surface, dp(14))
+                    alpha = if (inactive) 0.62f else 1f
+                    isClickable = true
+                    setOnClickListener {
+                        activeTab = index
+                        tabs[index].lastActive = System.currentTimeMillis()
+                        hideOverlay(overlay)
+                        renderActiveTab()
+                    }
+                    setOnLongClickListener {
+                        showTabGroupEditor(index)
+                        true
+                    }
+                }
+                val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                val title = tab.title.ifBlank {
+                    if (tab.incognito) "New incognito tab" else "New tab"
+                }
+                labels.addView(TextView(this).apply {
+                    text = title +
+                        (if (tab.group.isNotBlank()) "  ·  " + tab.group else "") +
+                        (if (inactive) "  ·  Inactive" else "")
+                    textSize = 14f
+                    setTextColor(fg)
+                    setSingleLine(true)
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(-1, -2))
+                labels.addView(TextView(this).apply {
+                    text = tab.url.ifBlank { if (tab.incognito) "Incognito" else "New tab" }
+                    textSize = 12f
+                    setTextColor(muted)
+                    setSingleLine(true)
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(3), 0, 0)
+                }, LinearLayout.LayoutParams(-1, -2))
+                tab.icon?.let { icon ->
+                    card.addView(ImageView(this).apply {
+                        setImageBitmap(icon)
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                    }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) })
+                }
+                card.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+                card.addView(glyphButton("\u2715") {
+                    closeTab(index)
+                    hideOverlay(overlay)
+                    if (tabs.isNotEmpty()) showTabSwitcher()
+                }, LinearLayout.LayoutParams(dp(40), dp(40)))
+                list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+            }
+            if (visible.isEmpty()) {
+                list.addView(TextView(this).apply {
+                    text = if (tabs.isEmpty()) "No tabs" else "No tab matches that"
+                    textSize = 14f
+                    setTextColor(muted)
+                    setPadding(dp(4), dp(8), dp(4), 0)
+                })
+            }
+        }
+
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(text: Editable?) {
+                renderList()
+            }
+        })
+
+        refreshGroupChips()
+        renderList()
+
+        // Chrome-style cleanup: tabs untouched for a day can be closed in one tap.
+        val inactiveCount = tabs.count {
+            it.url.isNotBlank() && System.currentTimeMillis() - it.lastActive > INACTIVE_TAB_MS
+        }
+        if (inactiveCount > 0) {
+            panel.addView(TextView(this).apply {
+                text = "Close $inactiveCount inactive tab" + (if (inactiveCount == 1) "" else "s")
+                textSize = 13f
+                setTextColor(accent)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(4), 0, 0, dp(8))
                 isClickable = true
                 setOnClickListener {
-                    activeTab = index
+                    val cutoff = System.currentTimeMillis() - INACTIVE_TAB_MS
+                    for (index in tabs.indices.reversed()) {
+                        if (index == activeTab) continue
+                        val candidate = tabs[index]
+                        if (candidate.url.isNotBlank() && candidate.lastActive < cutoff) {
+                            closeTab(index)
+                        }
+                    }
                     hideOverlay(overlay)
-                    renderActiveTab()
+                    showTabSwitcher()
                 }
-            }
-            val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            labels.addView(TextView(this).apply {
-                text = tab.title.ifBlank { if (tab.incognito) "New incognito tab" else "New tab" }
-                textSize = 14f
-                setTextColor(fg)
-                setSingleLine(true)
-                ellipsize = TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(-1, -2))
-            labels.addView(TextView(this).apply {
-                text = tab.url.ifBlank { if (tab.incognito) "Incognito" else "New tab" }
-                textSize = 12f
-                setTextColor(muted)
-                setSingleLine(true)
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, dp(3), 0, 0)
-            }, LinearLayout.LayoutParams(-1, -2))
-            tab.icon?.let { icon ->
-                card.addView(ImageView(this).apply {
-                    setImageBitmap(icon)
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) })
-            }
-            card.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
-            card.addView(glyphButton("\u2715") {
-                closeTab(index)
-                hideOverlay(overlay)
-                if (tabs.isNotEmpty()) showTabSwitcher()
-            }, LinearLayout.LayoutParams(dp(40), dp(40)))
-            list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         }
 
         val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
@@ -1853,17 +2049,69 @@ class BrowserActivity : Activity() {
         showOverlay(overlay)
     }
 
+    private fun showTabGroupEditor(index: Int) {
+        val tab = tabs.getOrNull(index) ?: return
+        val names = tabs.map { it.group }.filter { it.isNotBlank() }.distinct().toMutableList()
+        if (tab.group.isNotBlank() && !names.contains(tab.group)) names.add(0, tab.group)
+        val options = ArrayList<String>(names)
+        options.add("New group…")
+        options.add("Remove from group")
+        val labels = options.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Tab group")
+            .setItems(labels) { _, which ->
+                when (labels[which]) {
+                    "New group…" -> promptNewTabGroup(index)
+                    "Remove from group" -> {
+                        tabs.getOrNull(index)?.group = ""
+                        saveSession()
+                        showTabSwitcher()
+                    }
+                    else -> {
+                        tabs.getOrNull(index)?.group = labels[which]
+                        saveSession()
+                        showTabSwitcher()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun promptNewTabGroup(index: Int) {
+        val input = EditText(this).apply {
+            hint = "Group name"
+            setHintTextColor(muted)
+            setTextColor(fg)
+            setSingleLine(true)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("New tab group")
+            .setView(input)
+            .setPositiveButton("Create") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isNotEmpty()) {
+                    tabs.getOrNull(index)?.group = name
+                    saveSession()
+                }
+                showTabSwitcher()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun closeTab(index: Int) {
         if (tabs.size <= 1) {
             val tab = tabs[0]
             tab.startScript?.remove()
-            tab.webView?.let { pageArea.removeView(it); it.stopLoading(); it.destroy() }
+            tab.webView?.let { detach(it); it.stopLoading(); it.destroy() }
             tabs[0] = BrowserTab()
             activeTab = 0
         } else {
             val removed = tabs.removeAt(index)
             removed.startScript?.remove()
-            removed.webView?.let { pageArea.removeView(it); it.stopLoading(); it.destroy() }
+            removed.webView?.let { detach(it); it.stopLoading(); it.destroy() }
             activeTab = activeTab.coerceAtMost(tabs.lastIndex)
         }
         renderActiveTab()
@@ -2060,6 +2308,74 @@ class BrowserActivity : Activity() {
             showDownloadsPanel()
         })
 
+        val currentUrl = tabs.getOrNull(activeTab)?.url.orEmpty()
+        body.addView(settingsRow(
+            if (pageSaved(KEY_BOOKMARKS, currentUrl)) "Remove bookmark" else "Bookmark this page",
+            if (currentUrl.isBlank()) "Open a page to bookmark it" else displayUrl(currentUrl)
+        ) {
+            toggleSavedPage(KEY_BOOKMARKS, "bookmarks")
+            dismissSidebar(overlay, panel)
+        })
+        body.addView(settingsRow(
+            if (pageSaved(KEY_READING_LIST, currentUrl)) "Remove from reading list"
+            else "Add to reading list",
+            if (currentUrl.isBlank()) "Save a page to read later" else "Keep this page for later"
+        ) {
+            toggleSavedPage(KEY_READING_LIST, "reading list")
+            dismissSidebar(overlay, panel)
+        })
+        val bookmarkCount = loadSavedPages(KEY_BOOKMARKS).size
+        body.addView(settingsRow(
+            "Bookmarks",
+            if (bookmarkCount == 0) "No bookmarks yet"
+            else "$bookmarkCount saved"
+        ) {
+            dismissSidebar(overlay, panel)
+            showSavedPanel(
+                KEY_BOOKMARKS,
+                "Bookmarks",
+                "Bookmark a page from Settings and it appears here."
+            )
+        })
+        val readingCount = loadSavedPages(KEY_READING_LIST).size
+        body.addView(settingsRow(
+            "Reading list",
+            if (readingCount == 0) "Nothing saved for later"
+            else "$readingCount saved for later"
+        ) {
+            dismissSidebar(overlay, panel)
+            showSavedPanel(
+                KEY_READING_LIST,
+                "Reading list",
+                "Add a page from Settings to read it later."
+            )
+        })
+
+        val splitRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(6), dp(10))
+            background = rounded(surface, dp(14))
+        }
+        val splitLabels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        splitLabels.addView(TextView(this).apply {
+            text = "Split view"
+            textSize = 15f
+            setTextColor(fg)
+        })
+        splitLabels.addView(TextView(this).apply {
+            text = "Show the active tab and your latest other tab together"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+        splitRow.addView(splitLabels, LinearLayout.LayoutParams(0, -2, 1f))
+        splitRow.addView(Switch(this).apply {
+            isChecked = splitView
+            setOnCheckedChangeListener { _, checked -> setSplitView(checked) }
+        })
+        body.addView(splitRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+
         body.addView(sectionLabel("EXTENSIONS"))
         body.addView(settingsRow(
             "Userscripts",
@@ -2071,6 +2387,18 @@ class BrowserActivity : Activity() {
         })
 
         body.addView(sectionLabel("PRIVACY"))
+        body.addView(settingsRow("Passwords", passwordsDetail()) {
+            dismissSidebar(overlay, panel)
+            showPasswordsPanel()
+        })
+        body.addView(settingsRow("Site permissions", sitePermissionsDetail()) {
+            dismissSidebar(overlay, panel)
+            showSitePermissionsPanel()
+        })
+        body.addView(settingsRow("Safety check", "Check protections, permissions, and the engine") {
+            dismissSidebar(overlay, panel)
+            showSafetyCheckPanel()
+        })
         body.addView(settingsRow("Clear browsing data") {
             dismissSidebar(overlay, panel)
             clearBrowsingData()
@@ -3178,7 +3506,13 @@ class BrowserActivity : Activity() {
             val list = JSONArray()
             val savable = tabs.withIndex().filter { !it.value.incognito }
             savable.forEach { entry ->
-                list.put(JSONObject().put("url", entry.value.url).put("title", entry.value.title))
+                list.put(
+                    JSONObject()
+                        .put("url", entry.value.url)
+                        .put("title", entry.value.title)
+                        .put("group", entry.value.group)
+                        .put("lastActive", entry.value.lastActive)
+                )
             }
             val activeIndex = savable.indexOfFirst { it.index == activeTab }.coerceAtLeast(0)
             prefs.edit()
@@ -3199,7 +3533,14 @@ class BrowserActivity : Activity() {
                 val entry = list.optJSONObject(index) ?: continue
                 val url = entry.optString("url")
                 val title = entry.optString("title").ifBlank { if (url.isBlank()) "New tab" else url }
-                restored.add(BrowserTab(title = title, url = url))
+                restored.add(
+                    BrowserTab(
+                        title = title,
+                        url = url,
+                        group = entry.optString("group"),
+                        lastActive = entry.optLong("lastActive", System.currentTimeMillis())
+                    )
+                )
             }
         } catch (_: Throwable) {
             return
@@ -3718,6 +4059,907 @@ class BrowserActivity : Activity() {
         super.onDestroy()
     }
 
+    // ---------------------------------------------------------------- split view
+
+    private fun detach(view: View) {
+        (view.parent as? android.view.ViewGroup)?.removeView(view)
+    }
+
+    private fun splitPartner(): BrowserTab? {
+        if (!splitView) return null
+        return tabs.withIndex()
+            .filter { it.index != activeTab && it.value.url.isNotBlank() }
+            .maxByOrNull { it.value.lastActive }
+            ?.value
+    }
+
+    private fun setSplitView(enabled: Boolean) {
+        val hasPartner = tabs.withIndex().any { it.index != activeTab && it.value.url.isNotBlank() }
+        if (enabled && !hasPartner) {
+            splitView = false
+            Toast.makeText(this, "Open a second tab to use split view", Toast.LENGTH_SHORT).show()
+            renderActiveTab()
+            return
+        }
+        splitView = enabled
+        renderActiveTab()
+    }
+
+    private fun buildSplitColumn(
+        top: WebView,
+        bottom: WebView,
+        topTab: BrowserTab,
+        bottomTab: BrowserTab
+    ): View {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+        }
+        column.addView(buildSplitBar(topTab, bottomTab), LinearLayout.LayoutParams(-1, dp(28)))
+        column.addView(top, LinearLayout.LayoutParams(-1, 0, 1f))
+        column.addView(
+            View(this).apply { setBackgroundColor(divider) },
+            LinearLayout.LayoutParams(-1, dp(2))
+        )
+        column.addView(bottom, LinearLayout.LayoutParams(-1, 0, 1f))
+        return column
+    }
+
+    private fun buildSplitBar(topTab: BrowserTab, bottomTab: BrowserTab): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(surface)
+            setPadding(dp(12), 0, dp(2), 0)
+        }
+        bar.addView(TextView(this).apply {
+            text = "Split  " + topTab.title.ifBlank { displayUrl(topTab.url) } + " / " +
+                bottomTab.title.ifBlank { displayUrl(bottomTab.url) }
+            textSize = 11f
+            setTextColor(muted)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(TextView(this).apply {
+            text = "Close"
+            textSize = 12f
+            setTextColor(accent)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            isClickable = true
+            setOnClickListener { setSplitView(false) }
+        })
+        return bar
+    }
+
+    // ------------------------------------------------------------ saved pages
+
+    private fun loadSavedPages(key: String): MutableList<SavedPage> {
+        val entries = mutableListOf<SavedPage>()
+        val raw = prefs.getString(key, null) ?: return entries
+        try {
+            val array = JSONArray(raw)
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val url = item.optString("url")
+                if (url.isBlank()) continue
+                entries.add(SavedPage(item.optString("title"), url, item.optLong("time")))
+            }
+        } catch (_: Throwable) {
+            entries.clear()
+        }
+        return entries
+    }
+
+    private fun saveSavedPages(key: String, entries: List<SavedPage>) {
+        val array = JSONArray()
+        entries.forEach { entry ->
+            array.put(
+                JSONObject()
+                    .put("title", entry.title)
+                    .put("url", entry.url)
+                    .put("time", entry.time)
+            )
+        }
+        prefs.edit().putString(key, array.toString()).apply()
+    }
+
+    private fun pageSaved(key: String, url: String): Boolean =
+        url.isNotBlank() && loadSavedPages(key).any { it.url == url }
+
+    private fun toggleSavedPage(key: String, label: String) {
+        val tab = tabs.getOrNull(activeTab) ?: return
+        val url = tab.url
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            Toast.makeText(this, "Open a page first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val entries = loadSavedPages(key)
+        val existing = entries.indexOfFirst { it.url == url }
+        if (existing >= 0) {
+            entries.removeAt(existing)
+            Toast.makeText(this, "Removed from $label", Toast.LENGTH_SHORT).show()
+        } else {
+            val title = tab.title.takeIf { it.isNotBlank() && it != url } ?: displayUrl(url)
+            entries.add(0, SavedPage(title, url, System.currentTimeMillis()))
+            Toast.makeText(this, "Saved to $label", Toast.LENGTH_SHORT).show()
+        }
+        saveSavedPages(key, entries)
+    }
+
+    private fun showSavedPanel(key: String, title: String, emptyHint: String) {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+
+        val entries = loadSavedPages(key)
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = title
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = if (entries.isEmpty()) emptyHint
+            else "${entries.size} saved page${if (entries.size == 1) "" else "s"}"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, dp(12))
+        })
+
+        if (entries.isEmpty()) {
+            panel.addView(TextView(this).apply {
+                text = emptyHint
+                textSize = 14f
+                setTextColor(muted)
+                setPadding(dp(4), dp(8), dp(4), 0)
+            })
+        } else {
+            val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            entries.forEach { entry ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(11), dp(4), dp(11))
+                    background = rounded(surface, dp(14))
+                    isClickable = true
+                    setOnClickListener {
+                        hideOverlay(overlay)
+                        navigate(entry.url)
+                    }
+                }
+                val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                labels.addView(TextView(this).apply {
+                    text = entry.title.ifBlank { displayUrl(entry.url) }
+                    textSize = 14f
+                    setTextColor(fg)
+                    setSingleLine(true)
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(-1, -2))
+                labels.addView(TextView(this).apply {
+                    text = displayUrl(entry.url)
+                    textSize = 12f
+                    setTextColor(muted)
+                    setSingleLine(true)
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(3), 0, 0)
+                }, LinearLayout.LayoutParams(-1, -2))
+                card.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+                card.addView(glyphButton("\u2715") {
+                    val remaining = loadSavedPages(key).filterNot { it.url == entry.url }
+                    saveSavedPages(key, remaining)
+                    hideOverlay(overlay)
+                    showSavedPanel(key, title, emptyHint)
+                }, LinearLayout.LayoutParams(dp(40), dp(40)))
+                list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+            }
+            val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+            scroll.addView(list)
+            panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        animatePanelIn(panel)
+        showOverlay(overlay)
+    }
+
+    // -------------------------------------------------------------- passwords
+
+    private fun loadLogins(): MutableList<SavedLogin> {
+        val entries = mutableListOf<SavedLogin>()
+        val raw = prefs.getString(KEY_PASSWORDS, null) ?: return entries
+        try {
+            val array = JSONArray(raw)
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val host = item.optString("host")
+                val blob = item.optString("secret")
+                if (host.isBlank() || blob.isBlank()) continue
+                val password = SecureStore.open(blob) ?: continue
+                entries.add(SavedLogin(host, item.optString("username"), password, item.optLong("time")))
+            }
+        } catch (_: Throwable) {
+            entries.clear()
+        }
+        return entries
+    }
+
+    private fun saveLogins(entries: List<SavedLogin>) {
+        val array = JSONArray()
+        entries.forEach { entry ->
+            val secret = SecureStore.seal(entry.password)
+            if (secret.isBlank()) return@forEach
+            array.put(
+                JSONObject()
+                    .put("host", entry.host)
+                    .put("username", entry.username)
+                    .put("secret", secret)
+                    .put("time", entry.time)
+            )
+        }
+        prefs.edit().putString(KEY_PASSWORDS, array.toString()).apply()
+    }
+
+    private fun loginForHost(host: String): SavedLogin? =
+        loadLogins().firstOrNull { it.host.equals(host, ignoreCase = true) }
+
+    private fun rememberLogin(host: String, username: String, password: String) {
+        if (host.isBlank() || password.isBlank()) return
+        val entries = loadLogins()
+            .filterNot { it.host.equals(host, ignoreCase = true) }
+            .toMutableList()
+        entries.add(0, SavedLogin(host, username, password, System.currentTimeMillis()))
+        saveLogins(entries)
+    }
+
+    private fun offerSaveLogin(host: String, username: String, password: String) {
+        if (host.isBlank() || password.isBlank() || isFinishing) return
+        if (loginPromptVisible) return
+        val existing = loginForHost(host)
+        if (existing != null && existing.username == username && existing.password == password) return
+        loginPromptVisible = true
+        AlertDialog.Builder(this)
+            .setTitle("Save password?")
+            .setMessage(
+                if (username.isBlank()) "Save the password for $host in Uniq? It is kept encrypted on this device."
+                else "Save the login for $username on $host? It is kept encrypted on this device."
+            )
+            .setPositiveButton("Save") { _, _ ->
+                rememberLogin(host, username, password)
+                Toast.makeText(this, "Password saved", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Not now", null)
+            .setOnDismissListener { loginPromptVisible = false }
+            .show()
+    }
+
+    inner class PasswordBridge {
+        @JavascriptInterface
+        fun capture(host: String?, username: String?, password: String?) {
+            if (host.isNullOrBlank() || password.isNullOrBlank()) return
+            runOnUiThread { offerSaveLogin(host, username.orEmpty(), password) }
+        }
+    }
+
+    private fun passwordScript(url: String): String {
+        val host = try { Uri.parse(url).host } catch (_: Throwable) { null } ?: return ""
+        val login = loginForHost(host)
+        val hostJson = JSONObject.quote(host)
+        val userJson = JSONObject.quote(login?.username.orEmpty())
+        val passJson = JSONObject.quote(login?.password.orEmpty())
+        return """
+            (function(){
+              try {
+                if (window.__uniqLogins) return;
+                window.__uniqLogins = true;
+                var host = $hostJson;
+                var user = $userJson;
+                var pass = $passJson;
+                var fill = function(){
+                  if (!pass) return;
+                  try {
+                    var forms = document.querySelectorAll('form');
+                    for (var f = 0; f < forms.length; f++) {
+                      var passwordFields = forms[f].querySelectorAll('input[type="password"]');
+                      for (var i = 0; i < passwordFields.length; i++) {
+                        var field = passwordFields[i];
+                        if (field.value) continue;
+                        field.value = pass;
+                        var inputs = forms[f].querySelectorAll('input');
+                        for (var j = 0; j < inputs.length; j++) {
+                          var candidate = inputs[j];
+                          var type = (candidate.type || '').toLowerCase();
+                          var name = ((candidate.name || '') + ' ' + (candidate.id || '') + ' ' + (candidate.autocomplete || '')).toLowerCase();
+                          if ((type === 'text' || type === 'email' || type === 'tel') && !candidate.value &&
+                              /user|email|login|account|phone|mail/.test(name)) {
+                            candidate.value = user;
+                            candidate.dispatchEvent(new Event('input', { bubbles: true }));
+                            candidate.dispatchEvent(new Event('change', { bubbles: true }));
+                            break;
+                          }
+                        }
+                        field.dispatchEvent(new Event('input', { bubbles: true }));
+                        field.dispatchEvent(new Event('change', { bubbles: true }));
+                      }
+                    }
+                  } catch(e) {}
+                };
+                var capture = function(){
+                  try {
+                    var bridge = window.UniqPasswords;
+                    if (!bridge) return;
+                    var passwordFields = document.querySelectorAll('input[type="password"]');
+                    for (var i = 0; i < passwordFields.length; i++) {
+                      var field = passwordFields[i];
+                      if (!field.value) continue;
+                      var scope = field.form || document;
+                      var userValue = '';
+                      var inputs = scope.querySelectorAll('input');
+                      for (var j = 0; j < inputs.length; j++) {
+                        var candidate = inputs[j];
+                        var type = (candidate.type || '').toLowerCase();
+                        if ((type === 'text' || type === 'email' || type === 'tel') && candidate.value) {
+                          userValue = candidate.value;
+                          break;
+                        }
+                      }
+                      bridge.capture(host, userValue, field.value);
+                      return;
+                    }
+                  } catch(e) {}
+                };
+                document.addEventListener('submit', capture, true);
+                document.addEventListener('click', function(event){
+                  try {
+                    var target = event.target;
+                    if (target && target.closest &&
+                        target.closest('button, input[type="submit"], [role="button"]')) {
+                      setTimeout(capture, 350);
+                    }
+                  } catch(e) {}
+                }, true);
+                if (document.readyState === 'loading') {
+                  document.addEventListener('DOMContentLoaded', fill, { once: true });
+                } else {
+                  fill();
+                }
+                setTimeout(fill, 1200);
+              } catch(e) {}
+            })();
+        """.trimIndent()
+    }
+
+    private fun showPasswordsPanel() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+
+        val logins = loadLogins()
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Passwords"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "Logins are encrypted with a key held by this device's Keystore and never leave it"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, dp(12))
+        })
+
+        if (logins.isEmpty()) {
+            panel.addView(TextView(this).apply {
+                text = "Uniq offers to save a login when you sign in to a site. Saved logins autofill the next time you visit."
+                textSize = 14f
+                setTextColor(muted)
+                setPadding(dp(4), dp(8), dp(4), 0)
+            })
+        } else {
+            val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            logins.forEach { entry ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(11), dp(4), dp(11))
+                    background = rounded(surface, dp(14))
+                    isClickable = true
+                    setOnClickListener {
+                        AlertDialog.Builder(this@BrowserActivity)
+                            .setTitle(entry.host)
+                            .setMessage(
+                                "Username: " + entry.username.ifBlank { "not saved" } +
+                                    "\nPassword: " + entry.password
+                            )
+                            .setPositiveButton("Open site") { _, _ ->
+                                hideOverlay(overlay)
+                                navigate("https://${entry.host}")
+                            }
+                            .setNegativeButton("Remove") { _, _ ->
+                                val remaining = loadLogins().filterNot { it.host.equals(entry.host, true) }
+                                saveLogins(remaining)
+                                hideOverlay(overlay)
+                                showPasswordsPanel()
+                            }
+                            .setNeutralButton("Close", null)
+                            .show()
+                    }
+                }
+                val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                labels.addView(TextView(this).apply {
+                    text = entry.host
+                    textSize = 14f
+                    setTextColor(fg)
+                    setSingleLine(true)
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(-1, -2))
+                labels.addView(TextView(this).apply {
+                    text = entry.username.ifBlank { "No username" }
+                    textSize = 12f
+                    setTextColor(muted)
+                    setSingleLine(true)
+                    setPadding(0, dp(3), 0, 0)
+                }, LinearLayout.LayoutParams(-1, -2))
+                card.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+                list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+            }
+            val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+            scroll.addView(list)
+            panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        animatePanelIn(panel)
+        showOverlay(overlay)
+    }
+
+    // ------------------------------------------------------ site permissions
+
+    private fun loadSiteDecisions(): MutableList<SiteDecision> {
+        val entries = mutableListOf<SiteDecision>()
+        val raw = prefs.getString(KEY_SITE_PERMISSIONS, null) ?: return entries
+        try {
+            val array = JSONArray(raw)
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val host = item.optString("host")
+                val kind = item.optString("kind")
+                if (host.isBlank() || kind.isBlank()) continue
+                entries.add(SiteDecision(host, kind, item.optBoolean("allowed"), item.optLong("time")))
+            }
+        } catch (_: Throwable) {
+            entries.clear()
+        }
+        return entries
+    }
+
+    private fun saveSiteDecisions(entries: List<SiteDecision>) {
+        val array = JSONArray()
+        entries.forEach { entry ->
+            array.put(
+                JSONObject()
+                    .put("host", entry.host)
+                    .put("kind", entry.kind)
+                    .put("allowed", entry.allowed)
+                    .put("time", entry.time)
+            )
+        }
+        prefs.edit().putString(KEY_SITE_PERMISSIONS, array.toString()).apply()
+    }
+
+    private fun siteDecision(host: String, kind: String): Boolean? =
+        loadSiteDecisions()
+            .firstOrNull { it.host.equals(host, ignoreCase = true) && it.kind == kind }
+            ?.allowed
+
+    private fun rememberSiteDecision(host: String, kind: String, allowed: Boolean) {
+        val entries = loadSiteDecisions()
+            .filterNot { it.host.equals(host, ignoreCase = true) && it.kind == kind }
+            .toMutableList()
+        entries.add(0, SiteDecision(host, kind, allowed, System.currentTimeMillis()))
+        saveSiteDecisions(entries)
+    }
+
+    private fun permissionKind(resource: String): String? = when (resource) {
+        PermissionRequest.RESOURCE_VIDEO_CAPTURE -> "camera"
+        PermissionRequest.RESOURCE_AUDIO_CAPTURE -> "microphone"
+        else -> null
+    }
+
+    private fun permissionLabel(kind: String): String = when (kind) {
+        "camera" -> "Camera"
+        "microphone" -> "Microphone"
+        else -> "Location"
+    }
+
+    private fun handleSitePermissionRequest(tab: BrowserTab, request: PermissionRequest) {
+        val host = try { Uri.parse(request.origin?.toString().orEmpty()).host } catch (_: Throwable) { null }
+            ?: try { Uri.parse(tab.url).host } catch (_: Throwable) { null }
+        val kinds = request.resources.mapNotNull { permissionKind(it) }.distinct()
+        if (host.isNullOrBlank() || kinds.isEmpty()) {
+            request.deny()
+            return
+        }
+        val remembered = kinds.map { siteDecision(host, it) }
+        if (remembered.all { it == true }) {
+            grantWebPermission(request, kinds)
+            return
+        }
+        if (remembered.all { it == false }) {
+            request.deny()
+            return
+        }
+        val wanted = kinds.joinToString(" and ") { permissionLabel(it).lowercase(Locale.ROOT) }
+        AlertDialog.Builder(this)
+            .setTitle("Allow $host?")
+            .setMessage("This site wants to use your $wanted.")
+            .setPositiveButton("Allow") { _, _ ->
+                kinds.forEach { rememberSiteDecision(host, it, true) }
+                grantWebPermission(request, kinds)
+            }
+            .setNegativeButton("Block") { _, _ ->
+                kinds.forEach { rememberSiteDecision(host, it, false) }
+                request.deny()
+            }
+            .setOnCancelListener { request.deny() }
+            .show()
+    }
+
+    private fun grantWebPermission(request: PermissionRequest, kinds: List<String>) {
+        val needed = kinds.mapNotNull { kind ->
+            when (kind) {
+                "camera" -> android.Manifest.permission.CAMERA
+                "microphone" -> android.Manifest.permission.RECORD_AUDIO
+                else -> null
+            }
+        }.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (needed.isEmpty()) {
+            try {
+                request.grant(request.resources)
+            } catch (_: Throwable) {
+                request.deny()
+            }
+            return
+        }
+        try {
+            request.defer()
+        } catch (_: Throwable) {
+            request.deny()
+            return
+        }
+        pendingSitePermission = {
+            if (needed.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
+                try {
+                    request.grant(request.resources)
+                } catch (_: Throwable) {
+                    request.deny()
+                }
+            } else {
+                request.deny()
+                Toast.makeText(
+                    this,
+                    "Uniq needs the Android permission before the site can use it",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        requestPermissions(needed.toTypedArray(), REQ_SITE_PERMISSION)
+    }
+
+    private fun handleGeolocationRequest(origin: String, callback: GeolocationPermissions.Callback) {
+        val host = try { Uri.parse(origin).host } catch (_: Throwable) { null }
+        if (host.isNullOrBlank()) {
+            callback.invoke(origin, false, false)
+            return
+        }
+        when (siteDecision(host, "location")) {
+            true -> grantLocation(origin, callback)
+            false -> callback.invoke(origin, false, false)
+            null -> AlertDialog.Builder(this)
+                .setTitle("Allow $host?")
+                .setMessage("This site wants to know your location.")
+                .setPositiveButton("Allow") { _, _ ->
+                    rememberSiteDecision(host, "location", true)
+                    grantLocation(origin, callback)
+                }
+                .setNegativeButton("Block") { _, _ ->
+                    rememberSiteDecision(host, "location", false)
+                    callback.invoke(origin, false, false)
+                }
+                .setOnCancelListener { callback.invoke(origin, false, false) }
+                .show()
+        }
+    }
+
+    private fun grantLocation(origin: String, callback: GeolocationPermissions.Callback) {
+        val fine = android.Manifest.permission.ACCESS_FINE_LOCATION
+        val coarse = android.Manifest.permission.ACCESS_COARSE_LOCATION
+        if (checkSelfPermission(fine) == PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(coarse) == PackageManager.PERMISSION_GRANTED
+        ) {
+            callback.invoke(origin, true, false)
+            return
+        }
+        pendingSitePermission = {
+            val granted = checkSelfPermission(fine) == PackageManager.PERMISSION_GRANTED ||
+                checkSelfPermission(coarse) == PackageManager.PERMISSION_GRANTED
+            callback.invoke(origin, granted, false)
+        }
+        requestPermissions(arrayOf(fine, coarse), REQ_SITE_PERMISSION)
+    }
+
+    private fun showSitePermissionsPanel() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(10))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+
+        val decisions = loadSiteDecisions()
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Site permissions"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "Camera, microphone, and location choices you made for each site"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, dp(12))
+        })
+
+        if (decisions.isEmpty()) {
+            panel.addView(TextView(this).apply {
+                text = "No site has asked yet. Sites must ask before using the camera, microphone, or your location."
+                textSize = 14f
+                setTextColor(muted)
+                setPadding(dp(4), dp(8), dp(4), 0)
+            })
+        } else {
+            val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            decisions.groupBy { it.host }.forEach { (host, entries) ->
+                val detail = entries.sortedBy { it.kind }.joinToString("  ·  ") {
+                    permissionLabel(it.kind) + if (it.allowed) " allowed" else " blocked"
+                }
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(14), dp(11), dp(14), dp(11))
+                    background = rounded(surface, dp(14))
+                    isClickable = true
+                    setOnClickListener {
+                        AlertDialog.Builder(this@BrowserActivity)
+                            .setTitle(host)
+                            .setMessage(detail)
+                            .setPositiveButton("Reset") { _, _ ->
+                                saveSiteDecisions(loadSiteDecisions().filterNot { it.host.equals(host, true) })
+                                hideOverlay(overlay)
+                                showSitePermissionsPanel()
+                            }
+                            .setNegativeButton("Close", null)
+                            .show()
+                    }
+                }
+                card.addView(TextView(this).apply {
+                    text = host
+                    textSize = 14f
+                    setTextColor(fg)
+                    setSingleLine(true)
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(-1, -2))
+                card.addView(TextView(this).apply {
+                    text = detail
+                    textSize = 12f
+                    setTextColor(muted)
+                    setPadding(0, dp(3), 0, 0)
+                }, LinearLayout.LayoutParams(-1, -2))
+                list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+            }
+            val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+            scroll.addView(list)
+            panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        animatePanelIn(panel)
+        showOverlay(overlay)
+    }
+
+    private fun passwordsDetail(): String {
+        val count = loadLogins().size
+        return when (count) {
+            0 -> "No saved logins"
+            1 -> "1 saved login"
+            else -> "$count saved logins"
+        }
+    }
+
+    private fun sitePermissionsDetail(): String {
+        val hosts = loadSiteDecisions().map { it.host }.distinct()
+        return when { 
+            hosts.isEmpty() -> "Camera, microphone, and location per site"
+            hosts.size == 1 -> "1 site has a decision"
+            else -> "${hosts.size} sites have decisions"
+        }
+    }
+
+    // ------------------------------------------------------------ safety check
+
+    private fun showSafetyCheckPanel() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Safety check"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "Checks this browser's protections and the permissions you have granted"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, dp(12))
+        })
+
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val web = tabs.getOrNull(activeTab)?.webView
+        val safeBrowsing = if (Build.VERSION.SDK_INT >= 26) {
+            try { web?.settings?.safeBrowsingEnabled ?: true } catch (_: Throwable) { true }
+        } else false
+        list.addView(safetyRow(
+            "Safe Browsing",
+            if (safeBrowsing) "Warns about dangerous sites and downloads"
+            else "Not available on this WebView version",
+            safeBrowsing
+        ), LinearLayout.LayoutParams(-1, -2))
+        list.addView(safetyRow(
+            "Ad and tracker blocking",
+            when {
+                !blockerReady -> "Filter engine is still starting"
+                blockerEnabled -> "Blocking is on for every site"
+                else -> "Blocking is turned off in Settings"
+            },
+            blockerReady && blockerEnabled
+        ), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        val stale = stalePermissions()
+        val staleRow = safetyRow(
+            "Unused site permissions",
+            if (stale.isEmpty()) "No permission has gone unused for 30 days"
+            else "${stale.size} permission${if (stale.size == 1) "" else "s"} unused for 30+ days",
+            stale.isEmpty()
+        )
+        if (stale.isNotEmpty()) {
+            staleRow.setOnClickListener {
+                val hosts = stale.map { it.host }.distinct()
+                saveSiteDecisions(
+                    loadSiteDecisions().filterNot { decision ->
+                        decision.allowed && stale.any {
+                            it.host.equals(decision.host, true) && it.kind == decision.kind
+                        }
+                    }
+                )
+                Android.widget.Toast.makeText(
+                    this,
+                    "Removed ${hosts.size} unused permission${if (hosts.size == 1) "" else "s"}",
+                    Android.widget.Toast.LENGTH_SHORT
+                ).show()
+                hideOverlay(overlay)
+                showSafetyCheckPanel()
+            }
+        }
+        list.addView(staleRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        val logins = loadLogins()
+        list.addView(safetyRow(
+            "Saved passwords",
+            if (logins.isEmpty()) "No logins saved on this device"
+            else "${logins.size} login${if (logins.size == 1) "" else "s"} encrypted on this device",
+            true
+        ), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        val version = Regex("Chrome/(\\d+)").find(browserUserAgent)?.groupValues?.get(1) ?: "unknown"
+        list.addView(safetyRow(
+            "Browser engine",
+            "System WebView on Chromium $version; update Android System WebView through the Play Store",
+            version.toIntOrNull()?.let { it >= 100 } ?: false
+        ), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        panel.addView(list, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "Run again"
+            textSize = 13f
+            setTextColor(accent)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(4), dp(14), 0, dp(4))
+            isClickable = true
+            setOnClickListener {
+                hideOverlay(overlay)
+                showSafetyCheckPanel()
+            }
+        })
+
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        animatePanelIn(panel)
+        showOverlay(overlay)
+    }
+
+    private fun safetyRow(label: String, detail: String, ok: Boolean): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = rounded(surface, dp(14))
+        }
+        val dot = TextView(this).apply {
+            text = if (ok) "\u2713" else "!"
+            textSize = 15f
+            setTextColor(if (ok) Color.rgb(52, 168, 83) else Color.rgb(217, 48, 37))
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        }
+        row.addView(dot, LinearLayout.LayoutParams(dp(26), -2))
+        val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        labels.addView(TextView(this).apply {
+            text = label
+            textSize = 14f
+            setTextColor(fg)
+        }, LinearLayout.LayoutParams(-1, -2))
+        labels.addView(TextView(this).apply {
+            text = detail
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        }, LinearLayout.LayoutParams(-1, -2))
+        row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+        return row
+    }
+
+    private fun stalePermissions(): List<SiteDecision> {
+        val cutoff = System.currentTimeMillis() - STALE_PERMISSION_MS
+        return loadSiteDecisions().filter { it.allowed && it.time in 1..cutoff }
+    }
+
     private companion object {
         const val KEY_ENGINE = "search_engine"
         const val KEY_TABS = "open_tabs"
@@ -3730,6 +4972,12 @@ class BrowserActivity : Activity() {
         const val KEY_DOWNLOADS = "download_ids"
         const val KEY_USERSCRIPTS = "userscripts"
         const val KEY_RECENT_SEARCHES = "recent_searches"
+        const val KEY_BOOKMARKS = "bookmarks"
+        const val KEY_READING_LIST = "reading_list"
+        const val KEY_PASSWORDS = "saved_passwords"
+        const val KEY_SITE_PERMISSIONS = "site_permissions"
+        const val STALE_PERMISSION_MS = 30L * 24L * 60L * 60L * 1000L
+        const val INACTIVE_TAB_MS = 24L * 60L * 60L * 1000L
         const val RECENT_SEARCH_LIMIT = 10
         const val EXTRA_STANDALONE = "com.uniqbrowser.extra.STANDALONE"
         const val EXTRA_STANDALONE_NAME = "com.uniqbrowser.extra.STANDALONE_NAME"
@@ -3741,5 +4989,6 @@ class BrowserActivity : Activity() {
         const val THEME_DARK = 2
         const val REQ_DOWNLOAD = 41
         const val REQ_NOTIFY = 42
+        const val REQ_SITE_PERMISSION = 43
     }
 }

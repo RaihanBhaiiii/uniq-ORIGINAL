@@ -11,18 +11,43 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Home screen shows the Uniq mark and name plus shortcuts; the tab switcher lists open and incognito tabs.
 - Settings sidebar with an ad-blocking switch, a default search-engine picker (Google, DuckDuckGo, Bing, Brave Search, Startpage), a dark-mode choice (system, light, dark), incognito tabs that never reach history or the restored session, a history list with per-entry reopening and clearing, a downloads shortcut, and clear-browsing-data. Search engine and theme are remembered across launches. Blocked-request totals are not shown in the UI.
 - Downloads are handed to the Android DownloadManager and saved to the public Downloads folder, with a notification when finished.
+- Bookmarks and a reading list kept on the device: save the open page from Settings, reopen or remove saved pages, with no account needed.
+- Chrome-style tab organization: a search field in the tab switcher, named tab groups (long-press a tab to assign one), inactive tabs marked after a day with one-tap cleanup, and a split view that shows the active tab above your most recently used other tab.
+- Per-site camera, microphone, and location permissions with a remembered Allow/Block choice per site, a Site permissions screen to review or reset them, and a Safety check that reviews Safe Browsing, blocking, stale permissions, saved logins, and the WebView version.
+- A local password store: Uniq offers to save a login when a form is submitted, autofills it on the next visit, keeps it encrypted with a key held by the Android Keystore, and never sends it anywhere.
 - Uniq launcher icon: gradient tile with a white U, adaptive on Android 8+ and legacy PNGs on older devices.
 - Open tabs and the active tab are saved on pause and restored on the next launch, so a restart does not lose your pages.
 - A native filtering engine compiled as JNI libraries for `arm64-v8a` and `armeabi-v7a`.
 - Bundled network filter lists and resource data for first-run use.
 - Request interception with domain-specific cosmetic CSS and scriptlet injection, plus an after-load pass on every main-frame navigation, so rules follow in-site link navigation to new hosts.
 - Extra hardening on top of the filter lists: generic ad-slot and ad-frame hiding, a gesture-aware `window.open` guard that drops popups the page opens without a recent user tap, and scriptlets that run once per document.
-- GitHub Actions builds and signs a minified release APK with a fresh temporary key, then publishes it as a private GitHub Release asset on main-branch pushes and manual runs. Pull-request runs do not publish APKs.
+- GitHub Actions builds and signs a minified release APK, then publishes it as a private GitHub Release asset on main-branch pushes and manual runs. Pull-request runs do not publish APKs.
+- Release signing uses a persistent key stored in repository secrets, so a new APK installs over an older Uniq build; when the secrets are absent the workflow falls back to a throwaway per-run key and says so in the run summary and release notes.
 - The same run publishes a GitHub Pages download page ([`site/index.html`](site/index.html)) with the newest signed APK at `uniq-browser.apk`, a build number/commit/size line, and install instructions.
 
 ## Build and test
 
-The GitHub Actions workflow runs the Rust blocker smoke test, builds the native Android libraries, assembles the release APK, and signs and verifies it with a newly generated temporary key. Main-branch pushes and manual runs publish the APK as a uniquely tagged private GitHub Release asset; pull-request runs build and test without publishing. The APK download link is written to the Actions run summary and requires access to this private repository. Main-branch runs also deploy the download page to GitHub Pages; Pages must be enabled for the repository with **Source: GitHub Actions**, and on a private repository that needs a plan that supports private Pages. The smoke test loads the same bundled Brave filter snapshot used by the app and checks that a known `doubleclick.net` ad request on a matching publisher page is blocked.
+The GitHub Actions workflow runs the Rust blocker smoke test, builds the native Android libraries, assembles the release APK, and signs and verifies it. Main-branch pushes and manual runs publish the APK as a uniquely tagged private GitHub Release asset; pull-request runs build and test without publishing.
+
+### Persistent release signing key
+
+The workflow signs with a persistent keystore when these repository secrets exist, so each build can update an existing installation:
+
+- `ANDROID_KEYSTORE_BASE64`: the keystore file, base64-encoded (`base64 -w0 uniq-release.jks`).
+- `ANDROID_KEYSTORE_PASSWORD`: the keystore password.
+- `ANDROID_KEY_ALIAS`: the key alias (optional; defaults to `uniq-browser`).
+- `ANDROID_KEY_PASSWORD`: the key password (optional; defaults to the keystore password).
+
+Create the key once and keep it somewhere safe; losing it means future builds cannot update installs signed with it:
+
+```sh
+keytool -genkeypair -keystore uniq-release.jks -storetype PKCS12 \
+  -alias uniq-browser -keyalg RSA -keysize 4096 -validity 10000 \
+  -dname "CN=Uniq Browser,O=Uniq Browser,C=US"
+base64 -w0 uniq-release.jks   # paste into ANDROID_KEYSTORE_BASE64
+```
+
+Without those secrets the build still succeeds but is signed with a temporary key generated for that run, and the run summary, release notes, and download page say so. The APK download link is written to the Actions run summary and requires access to this private repository. Main-branch runs also deploy the download page to GitHub Pages; Pages must be enabled for the repository with **Source: GitHub Actions**, and on a private repository that needs a plan that supports private Pages. The smoke test loads the same bundled Brave filter snapshot used by the app and checks that a known `doubleclick.net` ad request on a matching publisher page is blocked.
 
 For a local Android build, use JDK 17, Android SDK platform 35, NDK 27.2.12479018, Rust stable, and `cargo-ndk`:
 
@@ -35,8 +60,12 @@ gradle :app:assembleDebug
 
 The APK is produced at `app/build/outputs/apk/debug/app-debug.apk`.
 
+## What is still missing
+
+Chrome's cross-device sync and its compromised-password checking need Google account services that are not available to a standalone WebView browser, so saved passwords and bookmarks stay on this device. Uniq does not claim to sync them.
+
 ## Important limits
 
-The platform web view does not expose the full network-request metadata available to a browser extension. Unavailable resource types are inferred from `Sec-Fetch-Dest` and `Accept` headers, so some type-specific filter rules may be less precise. Platform callbacks also do not cover every browser-internal or non-HTTP mechanism. Filter data is a pinned bundled snapshot and needs a future updater/release to refresh; this first build does not silently claim live list updates. The release APK uses a temporary key generated for that CI run, not a Play Store key. Because the key changes on each run and is discarded afterward, a later build cannot update an existing installation; uninstall the old APK before installing a new one. Upgrade-compatible distribution requires a persistent signing key stored securely in CI.
+The platform web view does not expose the full network-request metadata available to a browser extension. Unavailable resource types are inferred from `Sec-Fetch-Dest` and `Accept` headers, so some type-specific filter rules may be less precise. Platform callbacks also do not cover every browser-internal or non-HTTP mechanism. Filter data is a pinned bundled snapshot and needs a future updater/release to refresh; this first build does not silently claim live list updates. Release signing is upgrade-compatible only while the persistent keystore secrets above are configured. A run without them falls back to a throwaway key, and an APK signed that way cannot update an existing install: uninstall the old APK first in that case. Nothing is published to a Play Store key; this project ships APKs directly.
 
 See [technical notes](docs/TECHNICAL_NOTES.md), [filter-list attribution](docs/FILTER-LISTS.md), and [third-party notices](THIRD_PARTY_NOTICES.md).

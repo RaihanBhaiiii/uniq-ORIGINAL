@@ -58,19 +58,40 @@ jobs:
       - name: Build release APK
         run: gradle :app:assembleRelease
 
-      - name: Sign release APK with a temporary key
+      # A persistent key means a new APK can update an existing install. The keystore is
+      # stored base64-encoded in repository secrets; when the secrets are absent the build
+      # still succeeds, but falls back to a throwaway per-run key.
+      - name: Sign release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          signing_key="$RUNNER_TEMP/uniq-browser-temporary.p12"
-          signing_password="$(openssl rand -hex 32)"
-          keytool -genkeypair -noprompt \
-            -keystore "$signing_key" -storetype PKCS12 \
-            -storepass "$signing_password" -keypass "$signing_password" \
-            -alias uniq-browser -keyalg RSA -keysize 2048 -validity 3650 \
-            -dname "CN=Uniq Browser Temporary Release,O=Uniq Browser,C=US"
+          alias_name="${KEY_ALIAS:-uniq-browser}"
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ]; then
+            signing_key="$RUNNER_TEMP/uniq-release.p12"
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$signing_key"
+            store_password="$KEYSTORE_PASSWORD"
+            key_password="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            echo "SIGNING_MODE=persistent" >> "$GITHUB_ENV"
+            echo "Signed with the persistent release key." >> "$GITHUB_STEP_SUMMARY"
+          else
+            signing_key="$RUNNER_TEMP/uniq-browser-temporary.p12"
+            store_password="$(openssl rand -hex 32)"
+            key_password="$store_password"
+            keytool -genkeypair -noprompt \
+              -keystore "$signing_key" -storetype PKCS12 \
+              -storepass "$store_password" -keypass "$store_password" \
+              -alias "$alias_name" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Uniq Browser Temporary Release,O=Uniq Browser,C=US"
+            echo "SIGNING_MODE=temporary" >> "$GITHUB_ENV"
+            echo "No ANDROID_KEYSTORE_BASE64/ANDROID_KEYSTORE_PASSWORD secret: signed with a temporary key, so this APK cannot update an existing install." >> "$GITHUB_STEP_SUMMARY"
+          fi
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
-            --ks "$signing_key" --ks-key-alias uniq-browser \
-            --ks-pass "pass:$signing_password" --key-pass "pass:$signing_password" \
+            --ks "$signing_key" --ks-key-alias "$alias_name" \
+            --ks-pass "pass:$store_password" --key-pass "pass:$key_password" \
             --out app/build/outputs/apk/release/app-release.apk \
             app/build/outputs/apk/release/app-release-unsigned.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs \
@@ -89,11 +110,16 @@ jobs:
           asset="$RUNNER_TEMP/uniq-browser.apk"
           cp "$apk" "$asset"
           # One fixed tag keeps a single download URL that always serves the newest build.
+          if [ "${SIGNING_MODE:-temporary}" = "persistent" ]; then
+            note="Build ${GITHUB_RUN_NUMBER} from ${GITHUB_SHA:0:7}. Signed with the project's persistent release key, so it updates an existing install."
+          else
+            note="Build ${GITHUB_RUN_NUMBER} from ${GITHUB_SHA:0:7}. Signed with a temporary per-run key: uninstall an existing install before updating."
+          fi
           gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
           gh release create "$tag" "$asset" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Uniq Browser — latest APK" \
-            --notes "Build ${GITHUB_RUN_NUMBER} from ${GITHUB_SHA:0:7}. Signed with a temporary per-run key: uninstall an existing install before updating." \
+            --notes "$note" \
             --prerelease \
             --target "$GITHUB_SHA"
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/uniq-browser.apk"
@@ -112,7 +138,7 @@ jobs:
           cp site/index.html public/index.html
           cp app/src/main/res/mipmap-xxxhdpi/ic_launcher.png public/icon.png
           cat > public/build.json <<EOF
-          {"run": ${GITHUB_RUN_NUMBER}, "sha": "${GITHUB_SHA:0:7}", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "size": $(stat -c%s "$apk"), "url": "${APK_URL}"}
+          {"run": ${GITHUB_RUN_NUMBER}, "sha": "${GITHUB_SHA:0:7}", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "size": $(stat -c%s "$apk"), "url": "${APK_URL}", "signing": "${SIGNING_MODE:-temporary}"}
           EOF
           cat public/build.json
 

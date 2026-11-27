@@ -125,8 +125,8 @@
     </ol>
   </section>
 
-  <section class="card warn">
-    <p><strong>Updating:</strong> each build is signed with a temporary key, so a new APK cannot update an old install. Uninstall the previous Uniq Browser build first, then install the new one.</p>
+  <section class="card warn" id="update-note">
+    <p><strong>Updating:</strong> builds signed with the project's persistent release key install over an older Uniq Browser build. If this build used a temporary key, uninstall the previous build first.</p>
   </section>
 
   <section class="card">
@@ -155,6 +155,13 @@
         isNaN(when) ? '' : when.toISOString().slice(0, 10)
       ].filter(Boolean);
       document.getElementById('meta').textContent = parts.join(' · ');
+      var note = document.getElementById('update-note');
+      if (note && info.signing === 'persistent') {
+        note.classList.remove('warn');
+        note.innerHTML = '<p><strong>Updating:</strong> this build is signed with the project\'s persistent release key, so it installs over an older Uniq Browser build.</p>';
+      } else if (note && info.signing === 'temporary') {
+        note.innerHTML = '<p><strong>Updating:</strong> this build used a temporary signing key, so uninstall the previous Uniq Browser build before installing it.</p>';
+      }
     })
     .catch(function () { /* keep the static label */ });
 </script>
