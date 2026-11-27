@@ -16,7 +16,12 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Long-press a link or image for a menu: open it in a new or incognito tab, copy the link address, copy the link text, download the image, or copy the image address. Long-press the address bar to copy the current address.
 - Popups and `target="_blank"` links open in their own tab instead of replacing the page being read, and Play Store pages are handed to the Play Store app when it is installed.
 - Per-site camera, microphone, and location permissions with a remembered Allow/Block choice per site, a Site permissions screen to review or reset them, and a Safety check that reviews Safe Browsing, blocking, stale permissions, saved logins, and the WebView version.
-- A local password store: Uniq offers to save a login when a form is submitted, autofills it on the next visit, keeps it encrypted with a key held by the Android Keystore, and never sends it anywhere.
+- A local password store: Uniq offers to save a login when a form is submitted, autofills it on the next visit, and keeps it encrypted with a key held by the Android Keystore.
+- Chrome-style profiles: a top-right avatar opens a profile popover with the GitHub account, live sync status, Passwords & Autofill, Tabs from other devices, Sign out, other profiles, and Add Profile. Each profile has fully separate local data and its own GitHub account.
+- Serverless GitHub sync through the OAuth device flow and a private Gist: no backend, no client secret. Signing in shows an 8-character code, opens github.com/login/device, and stores the token encrypted with the Android Keystore.
+- Sync categories with tombstones: Bookmarks, History (latest 1,000), Open Tabs, Passwords & Autofill, and Settings, merged by id and `updatedAt` so deletions propagate. Pushes are debounced by 3 seconds; pulls happen at startup, on window focus, and every 45 seconds.
+- Zero-knowledge password sync: a Sync Passphrase derives an AES-256-GCM key (PBKDF2-HMAC-SHA256) on the device, so only ciphertext reaches the Gist. The passphrase is never stored or uploaded.
+- Tabs from other devices lists open tabs per synced device, and Send to your devices (long-press the address bar) delivers a tab that opens on the target device.
 - Uniq launcher icon: gradient tile with a white U, adaptive on Android 8+ and legacy PNGs on older devices.
 - Open tabs and the active tab are saved on pause and restored on the next launch, so a restart does not lose your pages.
 - A native filtering engine compiled as JNI libraries for `arm64-v8a` and `armeabi-v7a`.
@@ -62,9 +67,27 @@ gradle :app:assembleDebug
 
 The APK is produced at `app/build/outputs/apk/debug/app-debug.apk`.
 
+## GitHub sync setup
+
+Sync uses one public OAuth client id for the device flow (`Ov23li6Z4OndP3Z85mEW`), the `gist` scope, and a private Gist named `browser-sync-v1.json`. Nothing needs to be deployed or configured: sign in from the avatar menu, approve the code on GitHub, and Uniq creates the Gist the first time.
+
+Only the OAuth client id is public; there is no client secret anywhere in the app or this repository. All GitHub requests run from the app process, not from page JavaScript.
+
+Data written to the Gist:
+
+- `meta` with `schemaVersion` and `lastSyncedAt`
+- `bookmarks` with `id`, `parentId`, `title`, `url`, `isFolder`, `updatedAt`, `deleted`
+- `history` with `id`, `url`, `title`, `visitedAt`, `visitCount` (capped at 1,000)
+- `devices` keyed by device id with `deviceName`, `platform`, `lastActiveAt`, `openTabs`
+- `sharedTabs` for Send to your devices
+- `settings` with theme, homepage, search engine, ad blocking, custom flags
+- `encryptedVault`, Base64 of salt + IV + AES-GCM ciphertext of `{ passwords, autofill }`
+
+Passwords are only uploaded after a Sync Passphrase is set, and the app cannot recover that passphrase. Bookmarks, history, and open tabs are stored in the private Gist as plain JSON, which is why the Gist is secret and account-scoped.
+
 ## What is still missing
 
-Chrome's cross-device sync and its compromised-password checking need Google account services that are not available to a standalone WebView browser, so saved passwords and bookmarks stay on this device. Uniq does not claim to sync them.
+Chrome's compromised-password checking needs Google's breach service, so Uniq does not claim it. There is no background sync service: pulls happen while the browser is open (startup, focus, and every 45 seconds).
 
 ## Important limits
 

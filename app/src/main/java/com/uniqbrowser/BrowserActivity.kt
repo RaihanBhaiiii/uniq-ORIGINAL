@@ -77,6 +77,9 @@ import androidx.webkit.ScriptHandler
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.uniqbrowser.sync.BrowserSyncManager
+import com.uniqbrowser.sync.ProfileStore
+import com.uniqbrowser.sync.ReceivedTab
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -86,7 +89,9 @@ import java.util.Locale
 import kotlin.concurrent.thread
 
 class BrowserActivity : Activity() {
-    private val prefs by lazy { getSharedPreferences("uniq_prefs", Context.MODE_PRIVATE) }
+    // Resolved per profile, so each profile has fully separate bookmarks, history, tabs,
+    // logins and GitHub account.
+    private val prefs by lazy { ProfileStore.prefs(this) }
 
     private var themeMode = THEME_SYSTEM
     private var blockerEnabled = true
@@ -156,8 +161,16 @@ class BrowserActivity : Activity() {
         val enabled: Boolean
     )
 
-    // Bookmarks and reading-list items share the same shape and storage format.
-    private data class SavedPage(val title: String, val url: String, val time: Long)
+    // Bookmarks and reading-list items share the same shape and storage format. The
+    // id/updatedAt/deleted fields let deletions travel to other devices as tombstones.
+    private data class SavedPage(
+        val title: String,
+        val url: String,
+        val time: Long,
+        val id: String = "",
+        val updatedAt: Long = 0L,
+        val deleted: Boolean = false
+    )
 
     private data class SavedLogin(
         val host: String,
@@ -213,6 +226,10 @@ class BrowserActivity : Activity() {
     private var splitView = false
     private var pendingSitePermission: (() -> Unit)? = null
     private var loginPromptVisible = false
+    private var sync: BrowserSyncManager? = null
+    private var avatarButton: FrameLayout? = null
+    private var avatarBitmap: Bitmap? = null
+    private var syncStatusView: TextView? = null
 
     private lateinit var suggestPanel: LinearLayout
     private val suggestHandler = Handler(Looper.getMainLooper())
@@ -269,6 +286,7 @@ class BrowserActivity : Activity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        ProfileStore.ensureDefault(this)
         loadPreferences()
         setTheme(
             if (darkMode) android.R.style.Theme_Material_NoActionBar
@@ -281,6 +299,9 @@ class BrowserActivity : Activity() {
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
         )
         buildBrowserUi()
+        sync = BrowserSyncManager(applicationContext, prefs, createSyncListener())
+        renderAvatar()
+        sync?.avatarUrl()?.takeIf { it.isNotBlank() }?.let { loadAvatar(it) }
         val startUrl = intent?.data?.toString()
         if (standaloneMode && startUrl.isNullOrBlank()) {
             finish()
@@ -299,6 +320,7 @@ class BrowserActivity : Activity() {
         if (tabs.isEmpty()) addTab() else renderActiveTab()
         if (!startUrl.isNullOrBlank()) pendingUrl = startUrl
         startBlocker()
+        if (!standaloneMode) sync?.start()
     }
 
     private fun applySystemBars() {
@@ -360,11 +382,8 @@ class BrowserActivity : Activity() {
             background = rounded(omnibox, dp(22))
                                 setSelectAllOnFocus(true)
                     setOnLongClickListener {
-                        val url = tabs.getOrNull(activeTab)?.url.orEmpty()
-                        if (url.isNotBlank()) {
-                            copyToClipboard("Address", url)
-                            true
-                        } else false
+                        showAddressMenu()
+                        true
                     }
                     setOnEditorActionListener { _, actionId, event ->
                 if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE ||
@@ -400,6 +419,16 @@ class BrowserActivity : Activity() {
         val more = iconButton(R.drawable.ic_more_vert) { showSidebar() }
         moreButton = more
         toolbar.addView(more, LinearLayout.LayoutParams(dp(40), dp(44)))
+
+        val avatar = FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Profile and sync"
+            setOnClickListener { showProfilePopover() }
+        }
+        avatarButton = avatar
+        toolbar.addView(avatar, LinearLayout.LayoutParams(dp(40), dp(44)))
+        renderAvatar()
         topBar.addView(toolbar, LinearLayout.LayoutParams(-1, -2))
 
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -1616,7 +1645,7 @@ class BrowserActivity : Activity() {
     // No layout transitions here: they re-animate the whole row on each visibility change.
     private fun setToolbarControlsVisible(visible: Boolean) {
         if (!::toolbarRow.isInitialized) return
-        val controls = listOfNotNull(homeButton, newTabButton, tabsButton, moreButton)
+        val controls = listOfNotNull(homeButton, newTabButton, tabsButton, moreButton, avatarButton)
         if (controls.isEmpty()) return
         val bases = controls.map { view ->
             val width = when (view) {
@@ -1624,6 +1653,7 @@ class BrowserActivity : Activity() {
                 newTabButton -> dp(44)
                 tabsButton -> dp(36)
                 moreButton -> dp(40)
+                avatarButton -> dp(40)
                 else -> (view.layoutParams as? LinearLayout.LayoutParams)?.width ?: dp(40)
             }
             view to width
@@ -2280,6 +2310,7 @@ class BrowserActivity : Activity() {
             setOnCheckedChangeListener { _, checked ->
                 blockerEnabled = checked
                 prefs.edit().putBoolean(KEY_BLOCKING, checked).apply()
+                sync?.markSettingsChanged()
                 Toast.makeText(
                     this@BrowserActivity,
                     if (checked) "Ad blocking on" else "Ad blocking off",
@@ -2348,6 +2379,7 @@ class BrowserActivity : Activity() {
                 .setSingleChoiceItems(names, checked) { dialog, which ->
                     searchEngine = engines[which]
                     prefs.edit().putString(KEY_ENGINE, searchEngine.name).apply()
+                    sync?.markSettingsChanged()
                     engineValue.text = searchEngine.name
                     dialog.dismiss()
                 }
@@ -2380,6 +2412,7 @@ class BrowserActivity : Activity() {
                 .setTitle("Dark mode")
                 .setSingleChoiceItems(names, themeMode) { dialog, which ->
                     prefs.edit().putInt(KEY_THEME, which).apply()
+                    sync?.markSettingsChanged()
                     dialog.dismiss()
                     themeValue.text = themeName(which)
                     recreate()
@@ -2433,7 +2466,7 @@ class BrowserActivity : Activity() {
             toggleSavedPage(KEY_READING_LIST, "reading list")
             dismissSidebar(overlay, panel)
         })
-        val bookmarkCount = loadSavedPages(KEY_BOOKMARKS).size
+        val bookmarkCount = liveSavedPages(KEY_BOOKMARKS).size
         body.addView(settingsRow(
             "Bookmarks",
             if (bookmarkCount == 0) "No bookmarks yet"
@@ -2446,7 +2479,7 @@ class BrowserActivity : Activity() {
                 "Bookmark a page from Settings and it appears here."
             )
         })
-        val readingCount = loadSavedPages(KEY_READING_LIST).size
+        val readingCount = liveSavedPages(KEY_READING_LIST).size
         body.addView(settingsRow(
             "Reading list",
             if (readingCount == 0) "Nothing saved for later"
@@ -2677,6 +2710,7 @@ class BrowserActivity : Activity() {
                 )
             }
             prefs.edit().putString(KEY_HISTORY, array.toString()).apply()
+            sync?.schedulePush()
         } catch (_: Throwable) {
         }
     }
@@ -3624,6 +3658,7 @@ class BrowserActivity : Activity() {
                 .putString(KEY_TABS, list.toString())
                 .putInt(KEY_ACTIVE_TAB, activeIndex)
                 .apply()
+            sync?.schedulePush()
         } catch (_: Throwable) {
         }
     }
@@ -3656,8 +3691,19 @@ class BrowserActivity : Activity() {
         activeTab = prefs.getInt(KEY_ACTIVE_TAB, 0).coerceIn(0, tabs.lastIndex)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (!standaloneMode) sync?.start()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && !standaloneMode) sync?.onWindowFocused()
+    }
+
     override fun onPause() {
         if (!standaloneMode) saveSession()
+        sync?.stop()
         super.onPause()
     }
 
@@ -4156,6 +4202,7 @@ class BrowserActivity : Activity() {
 
     override fun onDestroy() {
         if (!standaloneMode) saveSession()
+        sync?.stop()
         playbackActive = false
         try {
             stopService(Intent(this, PlaybackService::class.java))
@@ -4167,6 +4214,857 @@ class BrowserActivity : Activity() {
             tab.webView?.destroy()
         }
         super.onDestroy()
+    }
+
+    // ------------------------------------------------------- profiles and sync
+
+    private fun createSyncListener(): BrowserSyncManager.Listener =
+        object : BrowserSyncManager.Listener {
+            override fun onSyncStateChanged() {
+                runOnUiThread {
+                    renderAvatar()
+                    syncStatusView?.text = sync?.stateText() ?: "Not signed in"
+                }
+            }
+
+            override fun onRemoteApplied(received: List<ReceivedTab>) {
+                runOnUiThread {
+                    if (received.isNotEmpty()) {
+                        received.forEach { tab -> openInNewTab(tab.url) }
+                        val message = if (received.size == 1) {
+                            "Tab received from " + received[0].from
+                        } else {
+                            received.size.toString() + " tabs received"
+                        }
+                        Toast.makeText(this@BrowserActivity, message, Toast.LENGTH_SHORT).show()
+                    }
+                    if (themeMode != prefs.getInt(KEY_THEME, THEME_SYSTEM)) {
+                        recreate()
+                        return@runOnUiThread
+                    }
+                    renderAvatar()
+                    if (received.isNotEmpty()) {
+                        val current = tabs.getOrNull(activeTab)
+                        if (current != null && current.url.isBlank()) renderActiveTab()
+                    }
+                }
+            }
+
+            override fun onAccountChanged() {
+                runOnUiThread {
+                    avatarBitmap = null
+                    renderAvatar()
+                    sync?.avatarUrl()?.takeIf { it.isNotBlank() }?.let { loadAvatar(it) }
+                }
+            }
+        }
+
+    private fun loadAvatar(url: String) {
+        if (url.isBlank()) return
+        thread(name = "uniq-avatar") {
+            val bitmap = try {
+                val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", browserUserAgent)
+                }
+                val bytes = connection.inputStream.use { it.readBytes() }
+                try {
+                    connection.disconnect()
+                } catch (_: Throwable) {
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            } catch (_: Throwable) {
+                null
+            }
+            if (bitmap == null) return@thread
+            runOnUiThread {
+                avatarBitmap = circularBitmap(bitmap)
+                renderAvatar()
+            }
+        }
+    }
+
+    private fun renderAvatar() {
+        val button = avatarButton ?: return
+        button.removeAllViews()
+        val manager = sync
+        val bitmap = avatarBitmap
+        val signedIn = manager != null && manager.isSignedIn()
+        if (signedIn && bitmap != null) {
+            button.addView(ImageView(this).apply {
+                setImageBitmap(bitmap)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = circle(surface)
+                clipToOutline = true
+            }, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+            return
+        }
+        if (signedIn && manager != null) {
+            val initial = (manager.accountName().ifBlank { manager.accountLogin() })
+                .trim().firstOrNull()?.uppercaseChar()?.toString() ?: "U"
+            button.addView(TextView(this).apply {
+                text = initial
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                typeface = Typeface.DEFAULT_BOLD
+                background = circle(accent)
+            }, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+            return
+        }
+        button.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_person)
+            setColorFilter(fg)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+    }
+
+    private fun buildAvatarView(size: Int): View {
+        val frame = FrameLayout(this).apply { background = circle(surface) }
+        val bitmap = avatarBitmap
+        if (bitmap != null) {
+            frame.addView(ImageView(this).apply {
+                setImageBitmap(bitmap)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                clipToOutline = true
+            }, FrameLayout.LayoutParams(-1, -1))
+        } else {
+            frame.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_person)
+                setColorFilter(muted)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(6), dp(6), dp(6), dp(6))
+            }, FrameLayout.LayoutParams(-1, -1))
+        }
+        return frame
+    }
+
+    private fun showProfilePopover() {
+        val manager = sync
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(16), dp(16), dp(10))
+            background = rounded(bg, dp(18))
+            elevation = dp(10).toFloat()
+            isClickable = true
+        }
+        val width = minOf(dp(330), (resources.displayMetrics.widthPixels * 0.92f).toInt())
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(
+            buildAvatarView(dp(44)),
+            LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(12) }
+        )
+        val identity = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val profile = ProfileStore.active(this)
+        val signedIn = manager != null && manager.isSignedIn()
+        val accountName = if (signedIn && manager != null) {
+            manager.accountName().ifBlank { manager.accountLogin() }
+        } else ""
+        identity.addView(TextView(this).apply {
+            text = if (signedIn) accountName.ifBlank { "GitHub user" }
+            else profile?.displayName ?: "Guest"
+            textSize = 16f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(-1, -2))
+        identity.addView(TextView(this).apply {
+            text = if (signedIn && manager != null) "@" + manager.accountLogin()
+            else "Not signed in"
+            textSize = 12f
+            setTextColor(muted)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(-1, -2))
+        val status = TextView(this).apply {
+            text = manager?.stateText() ?: "Not signed in"
+            textSize = 11f
+            setTextColor(
+                if (!manager?.lastError().isNullOrBlank()) Color.rgb(217, 48, 37) else accent
+            )
+            setPadding(0, dp(3), 0, 0)
+        }
+        syncStatusView = status
+        identity.addView(status, LinearLayout.LayoutParams(-1, -2))
+        header.addView(identity, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(
+            glyphButton("\u2715") { hideOverlay(overlay) },
+            LinearLayout.LayoutParams(dp(36), dp(36))
+        )
+        card.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        val primary = TextView(this).apply {
+            text = if (signedIn) "Manage your GitHub Sync" else "Turn on sync\u2026"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = rounded(accent, dp(12))
+            isClickable = true
+            setOnClickListener {
+                hideOverlay(overlay)
+                if (signedIn) showManageSyncPanel() else showSignInIntro()
+            }
+        }
+        card.addView(primary, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+
+        card.addView(settingsRow("Passwords & Autofill", "Saved logins and the sync passphrase") {
+            hideOverlay(overlay)
+            showPasswordsPanel()
+        })
+        card.addView(settingsRow("Tabs from other devices", "Open or send a tab") {
+            hideOverlay(overlay)
+            showDevicesPanel()
+        })
+        if (signedIn) {
+            card.addView(settingsRow("Sign out / Turn off sync", "Local data stays in this profile") {
+                hideOverlay(overlay)
+                confirmSignOut()
+            })
+        }
+
+        card.addView(sectionLabel("OTHER PROFILES"))
+        ProfileStore.profiles(this).forEach { other ->
+            val active = other.id == ProfileStore.activeId(this)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                isClickable = true
+                setOnClickListener {
+                    if (other.id == ProfileStore.activeId(this@BrowserActivity)) {
+                        hideOverlay(overlay)
+                    } else {
+                        ProfileStore.setActive(this@BrowserActivity, other.id)
+                        hideOverlay(overlay)
+                        recreate()
+                    }
+                }
+            }
+            row.addView(TextView(this).apply {
+                text = other.displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "G"
+                textSize = 13f
+                setTextColor(fg)
+                gravity = Gravity.CENTER
+                background = circle(surface)
+            }, LinearLayout.LayoutParams(dp(28), dp(28)).apply { rightMargin = dp(10) })
+            val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            labels.addView(TextView(this).apply {
+                text = other.displayName
+                textSize = 14f
+                setTextColor(fg)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            labels.addView(TextView(this).apply {
+                text = if (other.signedIn) "@" + other.login else "Local profile"
+                textSize = 11f
+                setTextColor(muted)
+                setPadding(0, dp(2), 0, 0)
+            })
+            row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+            if (active) {
+                row.addView(TextView(this).apply {
+                    text = "\u2713"
+                    textSize = 14f
+                    setTextColor(accent)
+                    gravity = Gravity.CENTER
+                }, LinearLayout.LayoutParams(dp(24), -2))
+            }
+            card.addView(row, LinearLayout.LayoutParams(-1, -2))
+        }
+        card.addView(settingsRow("+ Add Profile", "A separate browser with its own data") {
+            ProfileStore.add(
+                this,
+                "Profile " + (ProfileStore.profiles(this).size + 1)
+            )
+            hideOverlay(overlay)
+            recreate()
+        })
+
+        val scroll = ScrollView(this).apply { addView(card) }
+        overlay.addView(
+            scroll,
+            FrameLayout.LayoutParams(width, -2, Gravity.TOP or Gravity.END).apply {
+                topMargin = (if (topBarHeight > 0) topBarHeight else dp(56)) - dp(4)
+                rightMargin = dp(10)
+            }
+        )
+        animatePanelIn(card)
+        showOverlay(overlay)
+    }
+
+    private fun confirmSignOut() {
+        AlertDialog.Builder(this)
+            .setTitle("Turn off sync?")
+            .setMessage(
+                "GitHub sync stops for this profile. Bookmarks, history, and passwords already " +
+                    "on this device stay where they are."
+            )
+            .setPositiveButton("Turn off") { _, _ ->
+                sync?.signOut()
+                avatarBitmap = null
+                renderAvatar()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun actionButton(label: String, action: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 14f
+        setTextColor(Color.WHITE)
+        gravity = Gravity.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        background = rounded(accent, dp(14))
+        isClickable = true
+        setOnClickListener { action() }
+    }
+
+    private fun bodyText(value: String): TextView = TextView(this).apply {
+        text = value
+        textSize = 13f
+        setTextColor(muted)
+        setPadding(dp(4), dp(6), dp(4), dp(6))
+    }
+
+    private fun switchRow(
+        title: String,
+        detail: String,
+        checked: Boolean,
+        enabled: Boolean = true,
+        onChange: (Boolean) -> Unit
+    ): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(9), dp(6), dp(9))
+        }
+        val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        labels.addView(TextView(this).apply {
+            text = title
+            textSize = 15f
+            setTextColor(fg)
+        })
+        labels.addView(TextView(this).apply {
+            text = detail
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+        row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(Switch(this).apply {
+            isChecked = checked
+            isEnabled = enabled
+            alpha = if (enabled) 1f else 0.45f
+            setOnCheckedChangeListener { _, value -> onChange(value) }
+        })
+        return row
+    }
+
+    private fun showSignInIntro() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(20), dp(18), dp(20), dp(20))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Turn on sync"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(
+            glyphButton("\u2715") { hideOverlay(overlay) },
+            LinearLayout.LayoutParams(dp(40), dp(40))
+        )
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(bodyText(
+            "Uniq signs in with GitHub and asks only for the gist scope. Your data lives in a " +
+                "private GitHub Gist that only your account can open."
+        ))
+        panel.addView(bodyText(
+            "Passwords are encrypted on this device with your own sync passphrase before they " +
+                "are uploaded, so GitHub only ever stores ciphertext."
+        ))
+        panel.addView(bodyText(
+            "Signing in opens github.com/login/device and shows an 8-character code. No GitHub " +
+                "password is ever typed into Uniq."
+        ))
+        panel.addView(actionButton("Sign in with GitHub") {
+            hideOverlay(overlay)
+            startDeviceFlowUi()
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        animatePanelIn(panel)
+        showOverlay(overlay)
+    }
+
+    private fun startDeviceFlowUi() {
+        val manager = sync ?: return
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(20), dp(18), dp(20), dp(20))
+        }
+        overlay.setOnClickListener {
+            manager.cancelDeviceFlow()
+            hideOverlay(overlay)
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Sign in with GitHub"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") {
+            manager.cancelDeviceFlow()
+            hideOverlay(overlay)
+        }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(bodyText("Contacting GitHub\u2026"))
+        panel.addView(body, LinearLayout.LayoutParams(-1, -2))
+
+        manager.startDeviceFlow(
+            onCode = { code ->
+                body.removeAllViews()
+                body.addView(TextView(this).apply {
+                    text = "Enter this code on GitHub to finish signing in:"
+                    textSize = 14f
+                    setTextColor(fg)
+                    setPadding(0, dp(4), 0, dp(12))
+                })
+                val codeRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = rounded(surface, dp(14))
+                    setPadding(dp(16), dp(12), dp(10), dp(12))
+                }
+                codeRow.addView(TextView(this).apply {
+                    text = code.userCode
+                    textSize = 24f
+                    letterSpacing = 0.16f
+                    setTextColor(accent)
+                    typeface = Typeface.create("monospace", Typeface.BOLD)
+                    isTextSelectable = true
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                codeRow.addView(TextView(this).apply {
+                    text = "Copy"
+                    textSize = 13f
+                    setTextColor(accent)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    isClickable = true
+                    setOnClickListener { copyToClipboard("Device code", code.userCode) }
+                })
+                body.addView(codeRow, LinearLayout.LayoutParams(-1, -2))
+                body.addView(bodyText(
+                    "Waiting for GitHub\u2026 This closes by itself once you approve the code. " +
+                        "An interval of " + code.interval + "s is used between checks."
+                ))
+                openInNewTab(code.verificationUri)
+            },
+            onError = { message ->
+                body.removeAllViews()
+                body.addView(TextView(this).apply {
+                    text = message
+                    textSize = 14f
+                    setTextColor(Color.rgb(217, 48, 37))
+                    setPadding(0, dp(4), 0, dp(12))
+                })
+                body.addView(actionButton("Try again") {
+                    hideOverlay(overlay)
+                    startDeviceFlowUi()
+                }, LinearLayout.LayoutParams(-1, -2))
+            },
+            onDone = {
+                hideOverlay(overlay)
+                avatarBitmap = null
+                renderAvatar()
+                sync?.avatarUrl()?.takeIf { it.isNotBlank() }?.let { loadAvatar(it) }
+                showManageSyncPanel()
+            }
+        )
+
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        animatePanelIn(panel)
+        showOverlay(overlay)
+    }
+
+    private fun showManageSyncPanel() {
+        val manager = sync ?: return
+        if (!manager.isSignedIn()) {
+            showSignInIntro()
+            return
+        }
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(10))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "GitHub Sync"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(
+            glyphButton("\u2715") { hideOverlay(overlay) },
+            LinearLayout.LayoutParams(dp(40), dp(40))
+        )
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        val account = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        account.addView(
+            buildAvatarView(dp(40)),
+            LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(12) }
+        )
+        val identity = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        identity.addView(TextView(this).apply {
+            text = manager.accountName().ifBlank { manager.accountLogin() }
+            textSize = 15f
+            setTextColor(fg)
+        })
+        identity.addView(TextView(this).apply {
+            text = "@" + manager.accountLogin() + "  \u00b7  " + manager.stateText()
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+        identity.addView(TextView(this).apply {
+            text = "Last synced " + manager.lastSyncedLabel()
+            textSize = 11f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, 0)
+        })
+        account.addView(identity, LinearLayout.LayoutParams(0, -2, 1f))
+        panel.addView(account, LinearLayout.LayoutParams(-1, -2))
+
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(switchRow(
+            "Sync everything",
+            "Master switch for every category below",
+            manager.syncEverything()
+        ) { enabled ->
+            manager.setSyncEverything(enabled)
+            hideOverlay(overlay)
+            showManageSyncPanel()
+        }, LinearLayout.LayoutParams(-1, -2))
+
+        val categories = listOf(
+            Triple(BrowserSyncManager.CAT_BOOKMARKS, "Bookmarks", "Saved pages, including deletions"),
+            Triple(BrowserSyncManager.CAT_HISTORY, "History", "Your latest 1,000 pages"),
+            Triple(BrowserSyncManager.CAT_TABS, "Open tabs", "Tabs on your other devices"),
+            Triple(
+                BrowserSyncManager.CAT_PASSWORDS,
+                "Passwords & Autofill",
+                "Encrypted with your sync passphrase"
+            ),
+            Triple(BrowserSyncManager.CAT_SETTINGS, "Settings", "Theme, search engine, ad blocking")
+        )
+        categories.forEach { entry ->
+            val key = entry.first
+            val active = manager.syncEverything()
+            body.addView(switchRow(
+                entry.second,
+                entry.third,
+                manager.categoryEnabled(key),
+                active
+            ) { value ->
+                if (key == BrowserSyncManager.CAT_PASSWORDS && value &&
+                    !manager.hasVaultPassphrase()
+                ) {
+                    hideOverlay(overlay)
+                    showPassphraseDialog()
+                    return@switchRow
+                }
+                if (!manager.setCategoryEnabled(key, value)) {
+                    hideOverlay(overlay)
+                    showPassphraseDialog()
+                }
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        }
+
+        body.addView(settingsRow(
+            "Sync passphrase",
+            if (manager.hasVaultPassphrase()) "Unlocked on this device"
+            else "Required before passwords sync"
+        ) {
+            hideOverlay(overlay)
+            showPassphraseDialog()
+        })
+        body.addView(settingsRow("Sync now", "Last synced " + manager.lastSyncedLabel()) {
+            manager.syncNow()
+            hideOverlay(overlay)
+            Toast.makeText(this, "Sync started", Toast.LENGTH_SHORT).show()
+        })
+        if (manager.gistUrl().isNotBlank()) {
+            body.addView(settingsRow("View the sync gist on GitHub", "Private to your account") {
+                hideOverlay(overlay)
+                openInNewTab(manager.gistUrl())
+            })
+        }
+        val errorText = manager.lastError()
+        if (errorText.isNotBlank()) {
+            body.addView(TextView(this).apply {
+                text = errorText
+                textSize = 12f
+                setTextColor(Color.rgb(217, 48, 37))
+                setPadding(dp(4), dp(10), dp(4), 0)
+            })
+        }
+        body.addView(settingsRow("Turn off sync", "Keeps local data in this profile") {
+            hideOverlay(overlay)
+            confirmSignOut()
+        })
+
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        scroll.addView(body)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        animatePanelIn(panel)
+        showOverlay(overlay)
+    }
+
+    private fun showPassphraseDialog() {
+        val manager = sync ?: return
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        val input = EditText(this).apply {
+            hint = "Sync passphrase"
+            setHintTextColor(muted)
+            setTextColor(fg)
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        column.addView(input, LinearLayout.LayoutParams(-1, -2))
+        column.addView(TextView(this).apply {
+            text = if (manager.hasRemoteVault()) {
+                "Enter the passphrase already used for this account's vault."
+            } else {
+                "Choose a passphrase. It encrypts passwords on this device before upload and " +
+                    "is never sent to GitHub. Losing it means the encrypted vault cannot be read."
+            }
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(8), 0, 0)
+        }, LinearLayout.LayoutParams(-1, -2))
+        AlertDialog.Builder(this)
+            .setTitle(
+                if (manager.hasRemoteVault()) "Unlock passwords" else "Set sync passphrase"
+            )
+            .setView(column)
+            .setPositiveButton("Save") { _, _ ->
+                var failure: String? = null
+                manager.setPassphrase(input.text.toString()) { message -> failure = message }
+                val problem = failure
+                if (problem != null) {
+                    Toast.makeText(this, problem, Toast.LENGTH_LONG).show()
+                    showPassphraseDialog()
+                } else {
+                    Toast.makeText(this, "Passwords will sync encrypted", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showDevicesPanel() {
+        val manager = sync ?: return
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(10))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Tabs from other devices"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(
+            glyphButton("\u2715") { hideOverlay(overlay) },
+            LinearLayout.LayoutParams(dp(40), dp(40))
+        )
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (!manager.isSignedIn()) {
+            body.addView(bodyText("Sign in to GitHub to see tabs from your other devices."))
+            body.addView(actionButton("Turn on sync\u2026") {
+                hideOverlay(overlay)
+                showSignInIntro()
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        } else {
+            val devices = manager.otherDevices()
+            if (devices.isEmpty()) {
+                body.addView(bodyText(
+                    "No other device has synced yet. Install Uniq on another device and sign in " +
+                        "with the same GitHub account."
+                ))
+            } else {
+                devices.forEach { device ->
+                    body.addView(TextView(this).apply {
+                        text = device.name +
+                            (if (device.platform.isBlank()) "" else "  \u00b7  " + device.platform)
+                        textSize = 13f
+                        setTextColor(fg)
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(dp(4), dp(14), 0, dp(2))
+                    })
+                    body.addView(TextView(this).apply {
+                        text = "Active " + relativeTime(device.lastActiveAt)
+                        textSize = 11f
+                        setTextColor(muted)
+                        setPadding(dp(4), 0, 0, dp(6))
+                    })
+                    if (device.tabs.isEmpty()) {
+                        body.addView(bodyText("No open tabs reported"))
+                    } else {
+                        device.tabs.take(30).forEach { tab ->
+                            val card = LinearLayout(this).apply {
+                                orientation = LinearLayout.VERTICAL
+                                setPadding(dp(14), dp(10), dp(14), dp(10))
+                                background = rounded(surface, dp(12))
+                                isClickable = true
+                                setOnClickListener {
+                                    hideOverlay(overlay)
+                                    openInNewTab(tab.url)
+                                }
+                            }
+                            card.addView(TextView(this).apply {
+                                text = tab.title.ifBlank { displayUrl(tab.url) }
+                                textSize = 14f
+                                setTextColor(fg)
+                                setSingleLine(true)
+                                ellipsize = TextUtils.TruncateAt.END
+                            })
+                            card.addView(TextView(this).apply {
+                                text = displayUrl(tab.url)
+                                textSize = 11f
+                                setTextColor(muted)
+                                setSingleLine(true)
+                                ellipsize = TextUtils.TruncateAt.END
+                            })
+                            body.addView(
+                                card,
+                                LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) }
+                            )
+                        }
+                    }
+                }
+                val current = tabs.getOrNull(activeTab)
+                val url = current?.url.orEmpty()
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                    body.addView(sectionLabel("SEND THIS TAB"))
+                    val title = current?.title.orEmpty().ifBlank { displayUrl(url) }
+                    devices.forEach { device ->
+                        body.addView(settingsRow(device.name, "Send this page to that device") {
+                            manager.sendTab(url, title, device.id)
+                            hideOverlay(overlay)
+                            Toast.makeText(this, "Sent to " + device.name, Toast.LENGTH_SHORT).show()
+                        })
+                    }
+                }
+            }
+        }
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        scroll.addView(body)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        animatePanelIn(panel)
+        showOverlay(overlay)
+    }
+
+    private fun showAddressMenu() {
+        val current = tabs.getOrNull(activeTab)
+        val url = current?.url.orEmpty()
+        val manager = sync
+        val signedIn = manager?.isSignedIn() == true
+        val labels = mutableListOf<String>()
+        val actions = mutableListOf<() -> Unit>()
+        if (url.isNotBlank()) {
+            labels.add("Copy address")
+            actions.add { copyToClipboard("Address", url) }
+        }
+        if (url.isNotBlank() && signedIn) {
+            labels.add("Send to your devices")
+            actions.add { showSendTabPanel(url, current?.title.orEmpty()) }
+        }
+        if (signedIn) {
+            labels.add("Manage GitHub Sync")
+            actions.add { showManageSyncPanel() }
+        }
+        if (labels.isEmpty()) return
+        AlertDialog.Builder(this)
+            .setTitle(displayUrl(url).ifBlank { "Page" })
+            .setItems(labels.toTypedArray()) { _, which -> actions.getOrNull(which)?.invoke() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showSendTabPanel(url: String, title: String) {
+        val manager = sync ?: return
+        val devices = manager.otherDevices()
+        if (devices.isEmpty()) {
+            Toast.makeText(this, "No other synced devices yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = devices.map { it.name }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Send to your devices")
+            .setItems(labels) { _, which ->
+                val device = devices.getOrNull(which) ?: return@setItems
+                val label = title.ifBlank { displayUrl(url) }
+                manager.sendTab(url, label, device.id)
+                Toast.makeText(this, "Sent to " + device.name, Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     // ------------------------------------------------------- links and new windows
@@ -4330,7 +5228,17 @@ class BrowserActivity : Activity() {
                 val item = array.optJSONObject(index) ?: continue
                 val url = item.optString("url")
                 if (url.isBlank()) continue
-                entries.add(SavedPage(item.optString("title"), url, item.optLong("time")))
+                val time = item.optLong("time")
+                entries.add(
+                    SavedPage(
+                        title = item.optString("title"),
+                        url = url,
+                        time = time,
+                        id = item.optString("id").ifBlank { "bm_" + url.hashCode().toString(16) },
+                        updatedAt = item.optLong("updatedAt").takeIf { it > 0L } ?: time,
+                        deleted = item.optBoolean("deleted")
+                    )
+                )
             }
         } catch (_: Throwable) {
             entries.clear()
@@ -4346,13 +5254,19 @@ class BrowserActivity : Activity() {
                     .put("title", entry.title)
                     .put("url", entry.url)
                     .put("time", entry.time)
+                    .put("id", entry.id.ifBlank { "bm_" + entry.url.hashCode().toString(16) })
+                    .put("updatedAt", if (entry.updatedAt > 0L) entry.updatedAt else entry.time)
+                    .put("deleted", entry.deleted)
             )
         }
         prefs.edit().putString(key, array.toString()).apply()
     }
 
+    private fun liveSavedPages(key: String): List<SavedPage> =
+        loadSavedPages(key).filter { !it.deleted && it.url.isNotBlank() }
+
     private fun pageSaved(key: String, url: String): Boolean =
-        url.isNotBlank() && loadSavedPages(key).any { it.url == url }
+        url.isNotBlank() && liveSavedPages(key).any { it.url == url }
 
     private fun toggleSavedPage(key: String, label: String) {
         val tab = tabs.getOrNull(activeTab) ?: return
@@ -4362,16 +5276,27 @@ class BrowserActivity : Activity() {
             return
         }
         val entries = loadSavedPages(key)
-        val existing = entries.indexOfFirst { it.url == url }
+        val existing = entries.indexOfFirst { it.url == url && !it.deleted }
+        val now = System.currentTimeMillis()
         if (existing >= 0) {
-            entries.removeAt(existing)
+            entries[existing] = entries[existing].copy(deleted = true, updatedAt = now)
             Toast.makeText(this, "Removed from $label", Toast.LENGTH_SHORT).show()
         } else {
             val title = tab.title.takeIf { it.isNotBlank() && it != url } ?: displayUrl(url)
-            entries.add(0, SavedPage(title, url, System.currentTimeMillis()))
+            entries.add(
+                0,
+                SavedPage(
+                    title = title,
+                    url = url,
+                    time = now,
+                    id = "bm_" + now.toString(36),
+                    updatedAt = now
+                )
+            )
             Toast.makeText(this, "Saved to $label", Toast.LENGTH_SHORT).show()
         }
         saveSavedPages(key, entries)
+        sync?.schedulePush()
     }
 
     private fun showSavedPanel(key: String, title: String, emptyHint: String) {
@@ -4383,7 +5308,7 @@ class BrowserActivity : Activity() {
         }
         overlay.setOnClickListener { hideOverlay(overlay) }
 
-        val entries = loadSavedPages(key)
+        val entries = liveSavedPages(key)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -4443,8 +5368,14 @@ class BrowserActivity : Activity() {
                 }, LinearLayout.LayoutParams(-1, -2))
                 card.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
                 card.addView(glyphButton("\u2715") {
-                    val remaining = loadSavedPages(key).filterNot { it.url == entry.url }
+                    val now = System.currentTimeMillis()
+                    val remaining = loadSavedPages(key).map {
+                        if (it.url == entry.url && !it.deleted) {
+                            it.copy(deleted = true, updatedAt = now)
+                        } else it
+                    }
                     saveSavedPages(key, remaining)
+                    sync?.schedulePush()
                     hideOverlay(overlay)
                     showSavedPanel(key, title, emptyHint)
                 }, LinearLayout.LayoutParams(dp(40), dp(40)))
@@ -4507,6 +5438,7 @@ class BrowserActivity : Activity() {
             .toMutableList()
         entries.add(0, SavedLogin(host, username, password, System.currentTimeMillis()))
         saveLogins(entries)
+        sync?.schedulePush()
     }
 
     private fun offerSaveLogin(host: String, username: String, password: String) {
