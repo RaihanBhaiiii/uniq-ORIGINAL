@@ -29,6 +29,7 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.speech.RecognizerIntent
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
@@ -115,6 +116,12 @@ class BrowserActivity : Activity() {
     private val scrim: Int get() = Color.argb(if (darkMode) 170 else 120, 0, 0, 0)
     private val incognitoPill: Int get() = if (darkMode) Color.rgb(24, 25, 27) else Color.rgb(48, 52, 58)
     private val incognitoHint: Int = Color.rgb(189, 193, 198)
+
+    // Chrome's new-tab page: a pale blue canvas, tinted pills and white cards.
+    private val ntpBg: Int get() = if (darkMode) Color.rgb(20, 21, 24) else Color.rgb(238, 242, 250)
+    private val ntpPill: Int get() = if (darkMode) Color.rgb(54, 58, 66) else Color.rgb(211, 227, 253)
+    private val ntpCard: Int get() = if (darkMode) Color.rgb(32, 33, 36) else Color.WHITE
+    private val ntpTile: Int get() = if (darkMode) Color.rgb(60, 64, 67) else Color.rgb(241, 243, 244)
 
     private data class SearchEngine(val name: String, val query: String)
 
@@ -246,6 +253,7 @@ class BrowserActivity : Activity() {
     private lateinit var contentArea: FrameLayout
     private lateinit var toolbarRow: LinearLayout
     private var homeButton: View? = null
+    private var homeSpacer: View? = null
     private var newTabButton: View? = null
     private var moreButton: View? = null
     private var searchScrim: View? = null
@@ -369,6 +377,11 @@ class BrowserActivity : Activity() {
         val home = iconButton(R.drawable.ic_home) { showHome() }
         homeButton = home
         toolbar.addView(home, LinearLayout.LayoutParams(dp(42), dp(44)))
+        // Chrome's new-tab header has no omnibox: this spacer pushes the profile, tab
+        // count and menu to the right while the address bar is hidden.
+        val spacer = View(this).apply { visibility = View.GONE }
+        homeSpacer = spacer
+        toolbar.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
 
         address = EditText(this).apply {
             hint = "Search or type URL"
@@ -428,6 +441,9 @@ class BrowserActivity : Activity() {
         }
         avatarButton = avatar
         toolbar.addView(avatar, LinearLayout.LayoutParams(dp(40), dp(44)))
+        // Toolbar order matches Chrome: home, [omnibox], profile, tab count, menu.
+        toolbar.removeView(avatar)
+        toolbar.addView(avatar, toolbar.indexOfChild(tabsButton))
         renderAvatar()
         topBar.addView(toolbar, LinearLayout.LayoutParams(-1, -2))
 
@@ -589,11 +605,13 @@ class BrowserActivity : Activity() {
             if (!standaloneMode) {
                 pageArea.addView(buildHomePanel(), FrameLayout.LayoutParams(-1, -1))
                 address.setText("")
+                applyHomeChrome(true)
                 showToolbar()
             }
         } else {
             detach(web)
             pageArea.addView(web, FrameLayout.LayoutParams(-1, -1))
+            applyHomeChrome(false)
             syncAddress(tab.url)
         }
         updateTabsButton()
@@ -621,75 +639,432 @@ class BrowserActivity : Activity() {
     private fun buildHomePanel(): View {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
-            setBackgroundColor(bg)
+            setBackgroundColor(ntpBg)
             attachScrollHide(this)
         }
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(40), dp(24), dp(28))
-            setBackgroundColor(bg)
+            setPadding(dp(16), dp(4), dp(16), dp(28))
+            setBackgroundColor(ntpBg)
         }
         column.addView(buildWordmark(), LinearLayout.LayoutParams(-1, -2))
+        column.addView(buildHomeSearchBar(), LinearLayout.LayoutParams(-1, dp(56)))
+        column.addView(buildHomeActionRow(), LinearLayout.LayoutParams(-1, dp(48)).apply {
+            topMargin = dp(12)
+        })
+        column.addView(buildMostVisitedCard(), LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(18)
+        })
+        column.addView(buildDiscoverFeed(), LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(14)
+        })
 
         if (!blockerReady) {
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(18), dp(16), dp(18), dp(16))
-                background = rounded(surface, dp(16))
-            }
-            card.addView(TextView(this).apply {
-                text = if (blockerError) "Ad blocking failed to load" else "Starting ad blocking\u2026"
-                textSize = 15f
-                setTextColor(fg)
-                typeface = Typeface.DEFAULT_BOLD
+            column.addView(buildBlockerNotice(), LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(16)
             })
-            card.addView(TextView(this).apply {
-                text = if (blockerError) "Browsing stays paused until the filter engine is ready."
-                else "Preparing ad and tracker filters."
-                textSize = 13f
-                setTextColor(muted)
-                setPadding(0, dp(6), 0, 0)
-            })
-            if (blockerError) {
-                card.addView(TextView(this).apply {
-                    text = "Retry"
-                    textSize = 14f
-                    setTextColor(accent)
-                    typeface = Typeface.DEFAULT_BOLD
-                    setPadding(0, dp(12), 0, 0)
-                    isClickable = true
-                    setOnClickListener { startBlocker() }
-                })
-            }
-            column.addView(card, LinearLayout.LayoutParams(-1, -2))
         }
-
-        val shortcutsHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(22), dp(4), dp(14))
-        }
-        shortcutsHeader.addView(TextView(this).apply {
-            text = "SHORTCUTS"
-            textSize = 11f
-            setTextColor(muted)
-            letterSpacing = 0.08f
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        shortcutsHeader.addView(TextView(this).apply {
-            text = "Hold to edit"
-            textSize = 11f
-            setTextColor(muted)
-        })
-        column.addView(shortcutsHeader, LinearLayout.LayoutParams(-1, -2))
-        column.addView(buildShortcutGrid(), LinearLayout.LayoutParams(-1, -2))
 
         column.addView(buildHomeDownloadsCard(), LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = dp(18)
+            topMargin = dp(14)
         })
 
         animateHomeIn(column)
         scroll.addView(column)
         return scroll
+    }
+
+    private fun buildBlockerNotice(): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            background = rounded(ntpCard, dp(24))
+        }
+        card.addView(TextView(this).apply {
+            text = if (blockerError) "Ad blocking failed to load" else "Starting ad blocking\u2026"
+            textSize = 15f
+            setTextColor(fg)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        card.addView(TextView(this).apply {
+            text = if (blockerError) "Browsing stays paused until the filter engine is ready."
+            else "Preparing ad and tracker filters."
+            textSize = 13f
+            setTextColor(muted)
+            setPadding(0, dp(6), 0, 0)
+        })
+        if (blockerError) {
+            card.addView(TextView(this).apply {
+                text = "Retry"
+                textSize = 14f
+                setTextColor(accent)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, dp(12), 0, 0)
+                isClickable = true
+                setOnClickListener { startBlocker() }
+            })
+        }
+        return card
+    }
+
+    private fun buildHomeSearchBar(): View {
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(ntpPill, dp(28))
+            setPadding(dp(18), 0, dp(8), 0)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Search Google or type a URL"
+            setOnClickListener { openHomeSearch() }
+        }
+        pill.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_add)
+            setColorFilter(fg)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            isClickable = true
+            contentDescription = "Add a shortcut"
+            setOnClickListener { showShortcutEditor(null) }
+        }, LinearLayout.LayoutParams(dp(22), dp(22)))
+        pill.addView(TextView(this).apply {
+            text = "Search Google or type a URL"
+            textSize = 16f
+            setTextColor(fg)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(16), 0, dp(8), 0)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        pill.addView(tappableIcon(R.drawable.ic_mic, dp(22), fg) { startVoiceSearch() },
+            LinearLayout.LayoutParams(dp(42), dp(56)))
+        pill.addView(tappableIcon(R.drawable.ic_lens, dp(22), fg) { navigate("https://lens.google.com/") },
+            LinearLayout.LayoutParams(dp(42), dp(56)))
+        return pill
+    }
+
+    private fun buildHomeActionRow(): View {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(homeActionPill(R.drawable.ic_sparkle, "AI Mode") {
+            navigate("https://www.google.com/search?udm=50")
+        }, LinearLayout.LayoutParams(0, -1, 1f))
+        row.addView(homeActionPill(R.drawable.ic_incognito, "Incognito") {
+            addTab(incognito = true)
+        }, LinearLayout.LayoutParams(0, -1, 1f).apply { leftMargin = dp(12) })
+        return row
+    }
+
+    private fun homeActionPill(icon: Int, label: String, action: () -> Unit): View {
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = rounded(ntpPill, dp(24))
+            isClickable = true
+            isFocusable = true
+            contentDescription = label
+            setOnClickListener { action() }
+        }
+        pill.addView(ImageView(this).apply {
+            setImageResource(icon)
+            setColorFilter(fg)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }, LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(10) })
+        pill.addView(TextView(this).apply {
+            text = label
+            textSize = 15f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setSingleLine(true)
+        })
+        return pill
+    }
+
+    private fun buildMostVisitedCard(): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(16), dp(6), dp(6))
+            background = rounded(ntpCard, dp(26))
+        }
+        val strip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(6), 0, dp(6), 0)
+        }
+        shortcuts.forEach { shortcut ->
+            strip.addView(buildVisitedTile(shortcut), LinearLayout.LayoutParams(dp(78), -2))
+        }
+        strip.addView(buildVisitedAddTile(), LinearLayout.LayoutParams(dp(78), -2))
+        val scroller = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipToPadding = false
+        }
+        scroller.addView(strip)
+        card.addView(scroller, LinearLayout.LayoutParams(-1, -2))
+        return card
+    }
+
+    private fun buildVisitedTile(shortcut: Shortcut): View {
+        val tile = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            isClickable = true
+            isFocusable = true
+            contentDescription = shortcut.label
+            setOnClickListener { navigate(shortcut.url) }
+            setOnLongClickListener {
+                showShortcutOptions(shortcut)
+                true
+            }
+        }
+        val frame = FrameLayout(this).apply {
+            background = circle(ntpTint())
+            clipToOutline = true
+        }
+        val icon = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+        val cached = faviconCache.get(shortcut.url)
+        if (cached != null) icon.setImageBitmap(cached) else loadShortcutIcon(shortcut, icon)
+        frame.addView(icon, FrameLayout.LayoutParams(-1, -1))
+        tile.addView(frame, LinearLayout.LayoutParams(dp(58), dp(58)))
+        tile.addView(TextView(this).apply {
+            text = shortcut.label
+            textSize = 12f
+            setTextColor(fg)
+            gravity = Gravity.CENTER
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(2), dp(8), dp(2), 0)
+        }, LinearLayout.LayoutParams(-1, -2))
+        return tile
+    }
+
+    private fun buildVisitedAddTile(): View {
+        val tile = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Add a shortcut"
+            setOnClickListener { showShortcutEditor(null) }
+        }
+        val frame = FrameLayout(this).apply { background = circle(ntpTint()) }
+        frame.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_add)
+            setColorFilter(muted)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }, FrameLayout.LayoutParams(-1, -1))
+        tile.addView(frame, LinearLayout.LayoutParams(dp(58), dp(58)))
+        tile.addView(TextView(this).apply {
+            text = "Add"
+            textSize = 12f
+            setTextColor(muted)
+            gravity = Gravity.CENTER
+            setSingleLine(true)
+            setPadding(dp(2), dp(8), dp(2), 0)
+        }, LinearLayout.LayoutParams(-1, -2))
+        return tile
+    }
+
+    private fun ntpTint(): Int = if (darkMode) Color.rgb(60, 64, 67) else Color.rgb(240, 243, 248)
+
+    private fun buildDiscoverFeed(): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(2), dp(18), dp(2))
+            background = rounded(ntpCard, dp(26))
+            visibility = View.GONE
+        }
+        val holder = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        card.addView(holder, LinearLayout.LayoutParams(-1, -2))
+
+        fun show(stories: List<FeedStory>) {
+            if (stories.isEmpty()) return
+            holder.removeAllViews()
+            stories.take(8).forEach { story ->
+                holder.addView(buildStoryRow(story), LinearLayout.LayoutParams(-1, -2))
+            }
+            card.visibility = View.VISIBLE
+        }
+
+        val cached = HomeFeed.cachedStories()
+        if (cached.isNotEmpty()) show(cached)
+        HomeFeed.load { stories ->
+            runOnUiThread {
+                if (card.isAttachedToWindow) show(stories)
+            }
+        }
+        return card
+    }
+
+    private fun buildStoryRow(story: FeedStory): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(16), 0, 0)
+            isClickable = true
+            setOnClickListener { navigate(story.url) }
+        }
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        top.addView(TextView(this).apply {
+            text = story.title
+            textSize = 18f
+            setTextColor(fg)
+            maxLines = 4
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        val image = story.image
+        if (!image.isNullOrBlank()) {
+            val thumb = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = rounded(ntpTint(), dp(14))
+                clipToOutline = true
+            }
+            top.addView(thumb, LinearLayout.LayoutParams(dp(104), dp(78)).apply {
+                leftMargin = dp(14)
+            })
+            HomeFeed.loadImage(image) { bitmap ->
+                if (bitmap == null) return@loadImage
+                runOnUiThread {
+                    if (thumb.isAttachedToWindow) thumb.setImageBitmap(bitmap)
+                }
+            }
+        }
+        row.addView(top, LinearLayout.LayoutParams(-1, -2))
+
+        val meta = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        meta.addView(TextView(this).apply {
+            text = story.source.take(1).uppercase(Locale.ROOT)
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            background = circle(sourceColor(story.source))
+        }, LinearLayout.LayoutParams(dp(24), dp(24)).apply { rightMargin = dp(8) })
+        meta.addView(TextView(this).apply {
+            text = listOf(story.source, story.age)
+                .filter { it.isNotBlank() }
+                .joinToString(" \u00b7 ")
+            textSize = 12f
+            setTextColor(muted)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        meta.addView(tappableIcon(R.drawable.ic_share, dp(20), muted) {
+            shareStory(story)
+        }, LinearLayout.LayoutParams(dp(38), dp(38)))
+        meta.addView(tappableIcon(R.drawable.ic_more_vert, dp(20), muted) {
+            showStoryMenu(story)
+        }, LinearLayout.LayoutParams(dp(38), dp(38)))
+        row.addView(meta, LinearLayout.LayoutParams(-1, -2))
+        row.addView(View(this).apply { setBackgroundColor(divider) },
+            LinearLayout.LayoutParams(-1, 1).apply { topMargin = dp(16) })
+        return row
+    }
+
+    private fun sourceColor(name: String): Int {
+        val palette = intArrayOf(
+            Color.rgb(26, 115, 232), Color.rgb(217, 48, 37), Color.rgb(24, 128, 56),
+            Color.rgb(227, 116, 0), Color.rgb(147, 52, 230), Color.rgb(0, 123, 131)
+        )
+        return palette[(name.hashCode() and 0x7FFFFFFF) % palette.size]
+    }
+
+    private fun shareStory(story: FeedStory) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, "${story.title}\n${story.url}")
+        }
+        try {
+            startActivity(Intent.createChooser(intent, "Share story"))
+        } catch (_: Throwable) {
+            copyToClipboard("Story link", story.url)
+        }
+    }
+
+    private fun showStoryMenu(story: FeedStory) {
+        AlertDialog.Builder(this)
+            .setItems(arrayOf("Open in new tab", "Copy link", "Share")) { _, which ->
+                when (which) {
+                    0 -> openInNewTab(story.url)
+                    1 -> copyToClipboard("Link", story.url)
+                    else -> shareStory(story)
+                }
+            }
+            .show()
+    }
+
+    private fun tappableIcon(icon: Int, size: Int, tint: Int, action: () -> Unit): FrameLayout {
+        val frame = FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { action() }
+        }
+        frame.addView(ImageView(this).apply {
+            setImageResource(icon)
+            setColorFilter(tint)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
+        return frame
+    }
+
+    private fun openHomeSearch() {
+        applyHomeChrome(false)
+        address.requestFocus()
+        showKeyboard()
+    }
+
+    private fun startVoiceSearch() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Search with your voice")
+        }
+        try {
+            startActivityForResult(intent, REQ_VOICE)
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Voice search is not available on this device", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_VOICE || resultCode != RESULT_OK) return
+        val spoken = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            ?.firstOrNull()
+            ?.trim()
+        if (spoken.isNullOrBlank()) return
+        recordSearch(spoken)
+        navigate(resolveAddress(spoken))
+    }
+
+    private fun applyHomeChrome(home: Boolean) {
+        if (!::address.isInitialized) return
+        if (home && address.hasFocus()) {
+            address.clearFocus()
+            hideKeyboard()
+        }
+        address.visibility = if (home) View.GONE else View.VISIBLE
+        newTabButton?.visibility = if (home) View.GONE else View.VISIBLE
+        homeSpacer?.visibility = if (home) View.VISIBLE else View.GONE
+        // The new-tab canvas runs edge to edge, status bar and toolbar included.
+        val chrome = if (home) ntpBg else bg
+        topBar.setBackgroundColor(chrome)
+        window.statusBarColor = chrome
+        if (::root.isInitialized) root.setBackgroundColor(chrome)
+        if (::contentArea.isInitialized) contentArea.setBackgroundColor(chrome)
+        topBar.post {
+            if (!::topBar.isInitialized) return@post
+            topBarHeight = topBar.height
+            if (toolbarHidden) {
+                pageArea.setPadding(0, 0, 0, 0)
+                pageArea.getChildAt(0)?.translationY = topBarHeight.toFloat()
+            } else {
+                pageArea.setPadding(0, topBarHeight, 0, 0)
+            }
+        }
     }
 
     private fun createWebView(tab: BrowserTab): WebView {
@@ -1639,6 +2014,7 @@ class BrowserActivity : Activity() {
         val tab = tabs.getOrNull(activeTab) ?: return
         applyTabChrome(tab)
         syncAddress(tab.url)
+        applyHomeChrome(tab.url.isBlank())
     }
 
     // One animator drives every control so the bar expands/collapses in a single pass.
@@ -1795,6 +2171,7 @@ class BrowserActivity : Activity() {
         pageArea.removeAllViews()
         detach(web)
         pageArea.addView(web, FrameLayout.LayoutParams(-1, -1))
+        applyHomeChrome(false)
         syncAddress(url)
         address.clearFocus()
         installPageRules(tab, url)
@@ -2740,8 +3117,8 @@ class BrowserActivity : Activity() {
         val entries = loadDownloads()
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = rounded(surface, dp(16))
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+            background = rounded(ntpCard, dp(24))
             isClickable = true
             setOnClickListener { showDownloadsPanel() }
         }
@@ -3777,42 +4154,26 @@ class BrowserActivity : Activity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(0, dp(4), 0, dp(28))
+            setPadding(0, dp(22), 0, dp(24))
         }
-        val word = TextView(this).apply {
-            text = "Uniq"
-            textSize = 58f
-            gravity = Gravity.CENTER
-            typeface = Typeface.create("serif", Typeface.BOLD)
-            includeFontPadding = false
-            letterSpacing = 0.02f
+        val colors = intArrayOf(
+            0xFF4285F4.toInt(), 0xFFEA4335.toInt(), 0xFFFBBC05.toInt(),
+            0xFF4285F4.toInt(), 0xFF34A853.toInt(), 0xFFEA4335.toInt()
+        )
+        val word = SpannableString("Google")
+        for (index in 0 until word.length) {
+            word.setSpan(
+                ForegroundColorSpan(colors[index]), index, index + 1,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
         }
-        word.post {
-            val width = word.paint.measureText(word.text.toString())
-            if (width > 0f) {
-                word.paint.shader = LinearGradient(
-                    0f, 0f, width, word.paint.textSize,
-                    intArrayOf(
-                        Color.rgb(66, 133, 244),
-                        Color.rgb(155, 114, 203),
-                        Color.rgb(217, 101, 112),
-                        Color.rgb(244, 180, 0)
-                    ),
-                    null,
-                    Shader.TileMode.CLAMP
-                )
-                word.invalidate()
-            }
-        }
-        header.addView(word, LinearLayout.LayoutParams(-2, -2))
         header.addView(TextView(this).apply {
-            text = "Fast, private, ad-free browsing"
-            textSize = 13f
-            setTextColor(muted)
-            letterSpacing = 0.02f
+            text = word
+            textSize = 46f
             gravity = Gravity.CENTER
-            setPadding(0, dp(10), 0, 0)
-        })
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            includeFontPadding = false
+        }, LinearLayout.LayoutParams(-2, -2))
         return header
     }
 
@@ -6104,5 +6465,6 @@ class BrowserActivity : Activity() {
         const val REQ_DOWNLOAD = 41
         const val REQ_NOTIFY = 42
         const val REQ_SITE_PERMISSION = 43
+        const val REQ_VOICE = 44
     }
 }
