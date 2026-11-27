@@ -13,6 +13,8 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Downloads are handed to the Android DownloadManager and saved to the public Downloads folder, with a notification when finished.
 - Bookmarks and a reading list kept on the device: save the open page from Settings, reopen or remove saved pages, with no account needed.
 - Chrome-style tab organization: a search field in the tab switcher, named tab groups (long-press a tab to assign one), inactive tabs marked after a day with one-tap cleanup, and a split view that shows the active tab above your most recently used other tab.
+- Long-press a link or image for a menu: open it in a new or incognito tab, copy the link address, copy the link text, download the image, or copy the image address. Long-press the address bar to copy the current address.
+- Popups and `target="_blank"` links open in their own tab instead of replacing the page being read, and Play Store pages are handed to the Play Store app when it is installed.
 - Per-site camera, microphone, and location permissions with a remembered Allow/Block choice per site, a Site permissions screen to review or reset them, and a Safety check that reviews Safe Browsing, blocking, stale permissions, saved logins, and the WebView version.
 - A local password store: Uniq offers to save a login when a form is submitted, autofills it on the next visit, keeps it encrypted with a key held by the Android Keystore, and never sends it anywhere.
 - Uniq launcher icon: gradient tile with a white U, adaptive on Android 8+ and legacy PNGs on older devices.

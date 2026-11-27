@@ -5,6 +5,8 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
@@ -31,6 +33,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -355,8 +358,15 @@ class BrowserActivity : Activity() {
             imeOptions = EditorInfo.IME_ACTION_GO
             setPadding(dp(18), 0, dp(14), 0)
             background = rounded(omnibox, dp(22))
-            setSelectAllOnFocus(true)
-            setOnEditorActionListener { _, actionId, event ->
+                                setSelectAllOnFocus(true)
+                    setOnLongClickListener {
+                        val url = tabs.getOrNull(activeTab)?.url.orEmpty()
+                        if (url.isNotBlank()) {
+                            copyToClipboard("Address", url)
+                            true
+                        } else false
+                    }
+                    setOnEditorActionListener { _, actionId, event ->
                 if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE ||
                     event?.keyCode == KeyEvent.KEYCODE_ENTER
                 ) {
@@ -669,7 +679,9 @@ class BrowserActivity : Activity() {
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.javaScriptCanOpenWindowsAutomatically = false
-            settings.setSupportMultipleWindows(false)
+            // A popup or target=_blank link becomes a real Uniq tab instead of replacing
+            // the page the reader is on.
+            settings.setSupportMultipleWindows(true)
             settings.mediaPlaybackRequiresUserGesture = true
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             if (tab.incognito) settings.cacheMode = WebSettings.LOAD_NO_CACHE
@@ -711,6 +723,15 @@ class BrowserActivity : Activity() {
 
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest): Boolean {
                     val target = request.url.toString()
+                    if (request.isForMainFrame) {
+                        // A Play Store page belongs in the Play Store app, the way Chrome
+                        // hands it over, not inside the browser.
+                        val store = storeIntent(target)
+                        if (store != null && openExternally(store)) {
+                            view?.stopLoading()
+                            return true
+                        }
+                    }
                     if (target.startsWith("http://") || target.startsWith("https://")) {
                         if (request.isForMainFrame) {
                             rememberScroll(tab, view?.scrollY ?: 0)
@@ -719,12 +740,15 @@ class BrowserActivity : Activity() {
                         }
                         return false
                     }
-                    return try {
-                        startActivity(Intent(Intent.ACTION_VIEW, request.url))
-                        true
-                    } catch (_: Throwable) {
-                        true
+                    if (openExternally(Intent(Intent.ACTION_VIEW, request.url))) return true
+                    // No Play Store app installed: keep the reader on the web listing.
+                    if (target.startsWith("market://")) {
+                        val id = request.url.getQueryParameter("id")
+                        if (!id.isNullOrBlank()) {
+                            view?.loadUrl("https://play.google.com/store/apps/details?id=$id")
+                        }
                     }
+                    return true
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
@@ -780,6 +804,45 @@ class BrowserActivity : Activity() {
 
                 override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
                     if (icon != null) tab.icon = icon
+                }
+
+                // Popups and target=_blank links open as their own tab. A hidden WebView
+                // receives the window request, hands over its first URL, and is discarded.
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    val message = resultMsg ?: return false
+                    val transport = message.obj as? WebView.WebViewTransport ?: return false
+                    val probe = WebView(this@BrowserActivity)
+                    probe.settings.javaScriptEnabled = false
+                    var handled = false
+                    val deliver: (String) -> Unit = { target ->
+                        if (!handled) {
+                            handled = true
+                            probe.stopLoading()
+                            probe.post { probe.destroy() }
+                            openInNewTab(target)
+                        }
+                    }
+                    probe.webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            inner: WebView?,
+                            request: WebResourceRequest
+                        ): Boolean {
+                            deliver(request.url.toString())
+                            return true
+                        }
+
+                        override fun onPageStarted(inner: WebView?, url: String?, favicon: Bitmap?) {
+                            if (!url.isNullOrBlank() && url != "about:blank") deliver(url)
+                        }
+                    }
+                    transport.webView = probe
+                    message.sendToTarget()
+                    return true
                 }
 
                 override fun onPermissionRequest(request: PermissionRequest?) {
@@ -1055,8 +1118,8 @@ class BrowserActivity : Activity() {
 
     private fun buildPageScript(url: String): String {
         val adblock = if (blockerReady && blockerEnabled) buildInjectionScript(url) else ""
-        return PLAYBACK_SCRIPT + "\n" + CHROME_SCRIPT + "\n" + userscriptBundle(url) +
-            "\n" + passwordScript(url) + "\n" + adblock
+        return PLAYBACK_SCRIPT + "\n" + CHROME_SCRIPT + "\n" + CONTEXT_SCRIPT + "\n" +
+            userscriptBundle(url) + "\n" + passwordScript(url) + "\n" + adblock
     }
 
     private val CHROME_SCRIPT = """
@@ -1096,6 +1159,53 @@ class BrowserActivity : Activity() {
             document.addEventListener('scroll', report, true);
             setInterval(check, 700);
             check();
+          } catch(e) {}
+        })();
+    """.trimIndent()
+
+    // Long-press on a page reports the link and/or image under the finger, so the app can
+    // offer the Chrome-style "open in new tab / copy / download" menu.
+    private val CONTEXT_SCRIPT = """
+        (function(){
+          try {
+            if (window.__uniqContextMenu) return;
+            window.__uniqContextMenu = true;
+            var timer = null;
+            var startX = 0, startY = 0, pointX = 0, pointY = 0, moved = false;
+            var clearTimer = function(){ if (timer) { clearTimeout(timer); timer = null; } };
+            var report = function(){
+              try {
+                var element = document.elementFromPoint(pointX, pointY);
+                if (!element || !element.closest) return;
+                var link = element.closest('a[href]');
+                var image = element.closest('img');
+                var linkUrl = link ? link.href : '';
+                var linkText = link ? (link.textContent || '').trim().slice(0, 140) : '';
+                var imageUrl = image ? (image.currentSrc || image.src || '') : '';
+                if (!linkUrl && !imageUrl) return;
+                var bridge = window.UniqChrome;
+                if (bridge && bridge.contextMenu) bridge.contextMenu(linkUrl, linkText, imageUrl);
+              } catch(e) {}
+            };
+            document.addEventListener('touchstart', function(event){
+              if (!event.touches || event.touches.length !== 1) { clearTimer(); return; }
+              var touch = event.touches[0];
+              startX = touch.clientX; startY = touch.clientY;
+              pointX = startX; pointY = startY; moved = false;
+              clearTimer();
+              timer = setTimeout(function(){ timer = null; if (!moved) report(); }, 520);
+            }, { passive: true, capture: true });
+            document.addEventListener('touchmove', function(event){
+              if (!event.touches || !event.touches.length) return;
+              pointX = event.touches[0].clientX; pointY = event.touches[0].clientY;
+              if (Math.abs(pointX - startX) > 12 || Math.abs(pointY - startY) > 12) moved = true;
+            }, { passive: true, capture: true });
+            ['touchend','touchcancel','scroll'].forEach(function(name){
+              document.addEventListener(name, function(){
+                if (name === 'scroll') moved = true;
+                clearTimer();
+              }, { passive: true, capture: true });
+            });
           } catch(e) {}
         })();
     """.trimIndent()
@@ -1385,7 +1495,6 @@ class BrowserActivity : Activity() {
             setPadding(dp(18), dp(9), dp(18), dp(9))
             isClickable = true
             isFocusable = false
-            foreground = selectableForeground()
         }
         row.addView(TextView(this).apply {
             textSize = 15f
@@ -2600,7 +2709,6 @@ class BrowserActivity : Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(14))
             background = rounded(surface, dp(16))
             isClickable = true
-            foreground = selectableForeground()
             setOnClickListener { showDownloadsPanel() }
         }
         val header = LinearLayout(this).apply {
@@ -2715,7 +2823,6 @@ class BrowserActivity : Activity() {
                 setPadding(dp(14), dp(12), dp(14), dp(12))
                 background = rounded(surface, dp(14))
                 isClickable = true
-                foreground = selectableForeground()
                 setOnClickListener { openDownloaded(entry) }
                 setOnLongClickListener { confirmDeleteDownload(entry); true }
             }
@@ -3201,7 +3308,6 @@ class BrowserActivity : Activity() {
                 setPadding(dp(14), dp(10), dp(6), dp(10))
                 background = rounded(surface, dp(14))
                 isClickable = true
-                foreground = selectableForeground()
                 setOnLongClickListener {
                     AlertDialog.Builder(this@BrowserActivity)
                         .setTitle("Remove ${script.name}?")
@@ -3344,7 +3450,6 @@ class BrowserActivity : Activity() {
             setPadding(dp(14), dp(12), dp(14), dp(12))
             isClickable = true
             isFocusable = true
-            foreground = selectableForeground()
             setOnClickListener { action() }
         }
         row.addView(TextView(this).apply {
@@ -3581,6 +3686,17 @@ class BrowserActivity : Activity() {
         fun setImmersive(active: Boolean) {
             runOnUiThread { setPageImmersive(active) }
         }
+
+        @JavascriptInterface
+        fun contextMenu(link: String?, text: String?, image: String?) {
+            val linkValue = link.orEmpty().trim()
+            val imageValue = image.orEmpty().trim()
+            val textValue = text.orEmpty().trim()
+            if (linkValue.isBlank() && imageValue.isBlank()) return
+            runOnUiThread {
+                if (!isFinishing) showLinkMenu(linkValue, textValue, imageValue)
+            }
+        }
     }
 
     private fun onPlaybackChanged(playing: Boolean) {
@@ -3688,7 +3804,6 @@ class BrowserActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             isClickable = true
             isFocusable = true
-            foreground = selectableForeground()
         }
         val frame = FrameLayout(this).apply {
             background = circle(surface)
@@ -3961,11 +4076,12 @@ class BrowserActivity : Activity() {
     }
 
     private fun iconButton(icon: Int, action: () -> Unit): FrameLayout {
+        // No selectable background: its rectangular ripple was visible as a box around
+        // the round toolbar icons every time one was tapped.
         val frame = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
             setOnClickListener { action() }
-            foreground = selectableForeground()
         }
         frame.addView(ImageView(this).apply {
             setImageResource(icon)
@@ -3973,12 +4089,6 @@ class BrowserActivity : Activity() {
             scaleType = ImageView.ScaleType.FIT_CENTER
         }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
         return frame
-    }
-
-    private fun selectableForeground(): android.graphics.drawable.Drawable? {
-        val value = android.util.TypedValue()
-        val found = theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, value, true)
-        return if (found) getDrawable(value.resourceId) else null
     }
 
     private fun tabCountBox(): GradientDrawable = GradientDrawable().apply {
@@ -4057,6 +4167,83 @@ class BrowserActivity : Activity() {
             tab.webView?.destroy()
         }
         super.onDestroy()
+    }
+
+    // ------------------------------------------------------- links and new windows
+
+    private fun openInNewTab(url: String, incognito: Boolean = false) {
+        val store = storeIntent(url)
+        if (store != null && openExternally(store)) return
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            openExternally(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            return
+        }
+        addTab(incognito = incognito)
+        val tab = tabs[activeTab]
+        tab.url = url
+        tab.title = Uri.parse(url).host ?: url
+        renderActiveTab()
+        showToolbar()
+    }
+
+    // Play Store pages open in the Play Store app, like Chrome's "open in app" handoff.
+    private fun storeIntent(url: String): Intent? {
+        val uri = try { Uri.parse(url) } catch (_: Throwable) { return null }
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+        if (host != "play.google.com") return null
+        val id = uri.getQueryParameter("id")?.takeIf { it.isNotBlank() } ?: return null
+        return Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$id")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    private fun openExternally(intent: Intent): Boolean = try {
+        startActivity(intent)
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun copyToClipboard(label: String, value: String) {
+        try {
+            val manager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            manager.setPrimaryClip(ClipData.newPlainText(label, value))
+            Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Could not copy", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showLinkMenu(link: String, linkText: String, image: String) {
+        val labels = mutableListOf<String>()
+        val actions = mutableListOf<() -> Unit>()
+        if (link.isNotBlank()) {
+            labels.add("Open in new tab")
+            actions.add { openInNewTab(link) }
+            labels.add("Open in incognito tab")
+            actions.add { openInNewTab(link, incognito = true) }
+            labels.add("Copy link address")
+            actions.add { copyToClipboard("Link", link) }
+            if (linkText.isNotBlank()) {
+                labels.add("Copy link text")
+                actions.add { copyToClipboard("Link text", linkText) }
+            }
+        }
+        if (image.isNotBlank()) {
+            labels.add("Download image")
+            actions.add { startDownload(image, null, null, null) }
+            labels.add("Open image in new tab")
+            actions.add { openInNewTab(image) }
+            labels.add("Copy image address")
+            actions.add { copyToClipboard("Image", image) }
+        }
+        if (labels.isEmpty()) return
+        val items = labels.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(if (link.isNotBlank()) displayUrl(link) else "Image")
+            .setItems(items) { _, which -> actions.getOrNull(which)?.invoke() }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     // ---------------------------------------------------------------- split view
