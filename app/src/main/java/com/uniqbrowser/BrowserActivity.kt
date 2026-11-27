@@ -29,7 +29,6 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import android.speech.RecognizerIntent
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
@@ -365,7 +364,7 @@ class BrowserActivity : Activity() {
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
-            elevation = dp(2).toFloat()
+            elevation = 0f
         }
 
         val toolbar = LinearLayout(this).apply {
@@ -455,7 +454,6 @@ class BrowserActivity : Activity() {
             visibility = View.GONE
         }
         topBar.addView(progress, LinearLayout.LayoutParams(-1, dp(2)))
-        topBar.addView(View(this).apply { setBackgroundColor(divider) }, LinearLayout.LayoutParams(-1, 1))
 
         content.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
@@ -649,9 +647,6 @@ class BrowserActivity : Activity() {
         }
         column.addView(buildWordmark(), LinearLayout.LayoutParams(-1, -2))
         column.addView(buildHomeSearchBar(), LinearLayout.LayoutParams(-1, dp(56)))
-        column.addView(buildHomeActionRow(), LinearLayout.LayoutParams(-1, dp(48)).apply {
-            topMargin = dp(12)
-        })
         column.addView(buildMostVisitedCard(), LinearLayout.LayoutParams(-1, -2).apply {
             topMargin = dp(18)
         })
@@ -712,68 +707,19 @@ class BrowserActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = rounded(ntpPill, dp(28))
-            setPadding(dp(18), 0, dp(8), 0)
+            setPadding(dp(20), 0, dp(20), 0)
             isClickable = true
             isFocusable = true
-            contentDescription = "Search Google or type a URL"
+            contentDescription = "Search or type a URL"
             setOnClickListener { openHomeSearch() }
         }
-        pill.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_add)
-            setColorFilter(fg)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            isClickable = true
-            contentDescription = "Add a shortcut"
-            setOnClickListener { showShortcutEditor(null) }
-        }, LinearLayout.LayoutParams(dp(22), dp(22)))
         pill.addView(TextView(this).apply {
-            text = "Search Google or type a URL"
+            text = "Search or type a URL"
             textSize = 16f
             setTextColor(fg)
             setSingleLine(true)
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(16), 0, dp(8), 0)
         }, LinearLayout.LayoutParams(0, -2, 1f))
-        pill.addView(tappableIcon(R.drawable.ic_mic, dp(22), fg) { startVoiceSearch() },
-            LinearLayout.LayoutParams(dp(42), dp(56)))
-        pill.addView(tappableIcon(R.drawable.ic_lens, dp(22), fg) { navigate("https://lens.google.com/") },
-            LinearLayout.LayoutParams(dp(42), dp(56)))
-        return pill
-    }
-
-    private fun buildHomeActionRow(): View {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(homeActionPill(R.drawable.ic_sparkle, "AI Mode") {
-            navigate("https://www.google.com/search?udm=50")
-        }, LinearLayout.LayoutParams(0, -1, 1f))
-        row.addView(homeActionPill(R.drawable.ic_incognito, "Incognito") {
-            addTab(incognito = true)
-        }, LinearLayout.LayoutParams(0, -1, 1f).apply { leftMargin = dp(12) })
-        return row
-    }
-
-    private fun homeActionPill(icon: Int, label: String, action: () -> Unit): View {
-        val pill = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            background = rounded(ntpPill, dp(24))
-            isClickable = true
-            isFocusable = true
-            contentDescription = label
-            setOnClickListener { action() }
-        }
-        pill.addView(ImageView(this).apply {
-            setImageResource(icon)
-            setColorFilter(fg)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }, LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(10) })
-        pill.addView(TextView(this).apply {
-            text = label
-            textSize = 15f
-            setTextColor(fg)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setSingleLine(true)
-        })
         return pill
     }
 
@@ -1015,29 +961,6 @@ class BrowserActivity : Activity() {
         applyHomeChrome(false)
         address.requestFocus()
         showKeyboard()
-    }
-
-    private fun startVoiceSearch() {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Search with your voice")
-        }
-        try {
-            startActivityForResult(intent, REQ_VOICE)
-        } catch (_: Throwable) {
-            Toast.makeText(this, "Voice search is not available on this device", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQ_VOICE || resultCode != RESULT_OK) return
-        val spoken = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-            ?.firstOrNull()
-            ?.trim()
-        if (spoken.isNullOrBlank()) return
-        recordSearch(spoken)
-        navigate(resolveAddress(spoken))
     }
 
     private fun applyHomeChrome(home: Boolean) {
@@ -4157,10 +4080,9 @@ class BrowserActivity : Activity() {
             setPadding(0, dp(22), 0, dp(24))
         }
         val colors = intArrayOf(
-            0xFF4285F4.toInt(), 0xFFEA4335.toInt(), 0xFFFBBC05.toInt(),
-            0xFF4285F4.toInt(), 0xFF34A853.toInt(), 0xFFEA4335.toInt()
+            0xFF4285F4.toInt(), 0xFF8A5CF6.toInt(), 0xFFD97071.toInt(), 0xFFF4B400.toInt()
         )
-        val word = SpannableString("Google")
+        val word = SpannableString("Uniq")
         for (index in 0 until word.length) {
             word.setSpan(
                 ForegroundColorSpan(colors[index]), index, index + 1,
@@ -6465,6 +6387,5 @@ class BrowserActivity : Activity() {
         const val REQ_DOWNLOAD = 41
         const val REQ_NOTIFY = 42
         const val REQ_SITE_PERMISSION = 43
-        const val REQ_VOICE = 44
     }
 }
