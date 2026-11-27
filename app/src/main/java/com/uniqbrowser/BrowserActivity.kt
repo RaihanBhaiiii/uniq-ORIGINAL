@@ -4671,7 +4671,7 @@ class BrowserActivity : Activity() {
                     letterSpacing = 0.16f
                     setTextColor(accent)
                     typeface = Typeface.create("monospace", Typeface.BOLD)
-                    isTextSelectable = true
+                    setTextIsSelectable(true)
                 }, LinearLayout.LayoutParams(0, -2, 1f))
                 codeRow.addView(TextView(this).apply {
                     text = "Copy"
@@ -5760,12 +5760,7 @@ class BrowserActivity : Activity() {
             }
             return
         }
-        try {
-            request.defer()
-        } catch (_: Throwable) {
-            request.deny()
-            return
-        }
+        // The request is answered from onRequestPermissionsResult, so hold on to it.
         pendingSitePermission = {
             if (needed.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
                 try {
@@ -5998,10 +5993,10 @@ class BrowserActivity : Activity() {
                         }
                     }
                 )
-                Android.widget.Toast.makeText(
+                Toast.makeText(
                     this,
                     "Removed ${hosts.size} unused permission${if (hosts.size == 1) "" else "s"}",
-                    Android.widget.Toast.LENGTH_SHORT
+                    Toast.LENGTH_SHORT
                 ).show()
                 hideOverlay(overlay)
                 showSafetyCheckPanel()
