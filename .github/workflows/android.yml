@@ -123,42 +123,6 @@ jobs:
             --prerelease \
             --target "$GITHUB_SHA"
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/uniq-browser.apk"
-          echo "APK_URL=$url" >> "$GITHUB_ENV"
           echo "### Signed APK download" >> "$GITHUB_STEP_SUMMARY"
           echo "$url" >> "$GITHUB_STEP_SUMMARY"
           echo "Download URL: $url"
-
-      - name: Assemble the download page
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        run: |
-          set -euo pipefail
-          apk="app/build/outputs/apk/release/app-release.apk"
-          test -s "$apk"
-          mkdir -p public
-          cp site/index.html public/index.html
-          cp app/src/main/res/mipmap-xxxhdpi/ic_launcher.png public/icon.png
-          cat > public/build.json <<EOF
-          {"run": ${GITHUB_RUN_NUMBER}, "sha": "${GITHUB_SHA:0:7}", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "size": $(stat -c%s "$apk"), "url": "${APK_URL}", "signing": "${SIGNING_MODE:-temporary}"}
-          EOF
-          cat public/build.json
-
-      - name: Upload the download page
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: public
-
-  deploy:
-    needs: build
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4

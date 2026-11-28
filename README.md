@@ -30,7 +30,6 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Extra hardening on top of the filter lists: generic ad-slot and ad-frame hiding, a gesture-aware `window.open` guard that drops popups the page opens without a recent user tap, and scriptlets that run once per document.
 - GitHub Actions builds and signs a minified release APK, then publishes it as a private GitHub Release asset on main-branch pushes and manual runs. Pull-request runs do not publish APKs.
 - Release signing uses a persistent key stored in repository secrets, so a new APK installs over an older Uniq build; when the secrets are absent the workflow falls back to a throwaway per-run key and says so in the run summary and release notes.
-- The same run publishes a GitHub Pages download page ([`site/index.html`](site/index.html)) with the newest signed APK at `uniq-browser.apk`, a build number/commit/size line, and install instructions.
 
 ## Build and test
 
@@ -54,7 +53,7 @@ keytool -genkeypair -keystore uniq-release.jks -storetype PKCS12 \
 base64 -w0 uniq-release.jks   # paste into ANDROID_KEYSTORE_BASE64
 ```
 
-Without those secrets the build still succeeds but is signed with a temporary key generated for that run, and the run summary, release notes, and download page say so. The APK download link is written to the Actions run summary and requires access to this private repository. Main-branch runs also deploy the download page to GitHub Pages; Pages must be enabled for the repository with **Source: GitHub Actions**, and on a private repository that needs a plan that supports private Pages. The smoke test loads the same bundled Brave filter snapshot used by the app and checks that a known `doubleclick.net` ad request on a matching publisher page is blocked.
+Without those secrets the build still succeeds but is signed with a temporary key generated for that run, and the run summary and release notes say so. The APK download link is written to the Actions run summary and requires access to this private repository. The workflow does not deploy GitHub Pages. The smoke test loads the same bundled Brave filter snapshot used by the app and checks that a known `doubleclick.net` ad request on a matching publisher page is blocked.
 
 For a local Android build, use JDK 17, Android SDK platform 35, NDK 27.2.12479018, Rust stable, and `cargo-ndk`:
 
