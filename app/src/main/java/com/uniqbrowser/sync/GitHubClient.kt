@@ -1,22 +1,13 @@
 package com.uniqbrowser.sync
 
+import android.net.Uri
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.net.HttpURLConnection
 import java.net.URL
 
-// All GitHub traffic runs here, in the app process, so the WebView's CORS rules never apply.
-// Only public OAuth client identifiers are used: there is no client secret.
-
-data class DeviceCode(
-    val deviceCode: String,
-    val userCode: String,
-    val verificationUri: String,
-    val expiresIn: Int,
-    val interval: Int
-)
-
-data class DeviceTokenResult(val token: String?, val error: String?)
+// GitHub's public authorization step uses an external browser. The client secret stays on
+// the Cloudflare Worker, which exchanges the short-lived authorization code for a token.
 
 data class GitHubUser(val login: String, val name: String, val avatarUrl: String)
 
@@ -33,36 +24,56 @@ object GitHubClient {
     const val CLIENT_ID = "Ov23li6Z4OndP3Z85mEW"
     const val SCOPE = "gist"
     const val SYNC_FILE = "browser-sync-v1.json"
+    const val CALLBACK_URI = "com.uniqbrowser://oauth/callback"
+    const val WORKER_URL = "https://uniq-github-oauth.tipuraihanff.workers.dev"
 
-    private const val DEVICE_CODE_URL = "https://github.com/login/device/code"
-    private const val TOKEN_URL = "https://github.com/login/oauth/access_token"
+    private const val AUTHORIZATION_URL = "https://github.com/login/oauth/authorize"
+    private const val TOKEN_EXCHANGE_URL = "$WORKER_URL/exchange"
     private const val API = "https://api.github.com"
 
-    fun requestDeviceCode(): DeviceCode {
-        val body = JSONObject()
-            .put("client_id", CLIENT_ID)
-            .put("scope", SCOPE)
-        val response = JSONObject(request(DEVICE_CODE_URL, "POST", null, body))
-        return DeviceCode(
-            deviceCode = response.getString("device_code"),
-            userCode = response.getString("user_code"),
-            verificationUri = response.optString("verification_uri").takeIf { it.isNotBlank() }
-                ?: "https://github.com/login/device",
-            expiresIn = response.optInt("expires_in", 900),
-            interval = response.optInt("interval", 5)
-        )
-    }
+    fun authorizationUrl(state: String, codeChallenge: String): String =
+        Uri.parse(AUTHORIZATION_URL).buildUpon()
+            .appendQueryParameter("client_id", CLIENT_ID)
+            .appendQueryParameter("redirect_uri", CALLBACK_URI)
+            .appendQueryParameter("scope", SCOPE)
+            .appendQueryParameter("state", state)
+            .appendQueryParameter("code_challenge", codeChallenge)
+            .appendQueryParameter("code_challenge_method", "S256")
+            .appendQueryParameter("prompt", "select_account")
+            .build()
+            .toString()
 
-    // GitHub answers 200 with an "error" field while the user has not approved yet.
-    fun pollDeviceToken(deviceCode: String): DeviceTokenResult {
+    fun exchangeAuthorizationCode(code: String, codeVerifier: String): String {
         val body = JSONObject()
-            .put("client_id", CLIENT_ID)
-            .put("device_code", deviceCode)
-            .put("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
-        val response = JSONObject(request(TOKEN_URL, "POST", null, body))
-        val token = response.optString("access_token").takeIf { it.isNotBlank() && it != "null" }
-        val error = response.optString("error").takeIf { it.isNotBlank() && it != "null" }
-        return DeviceTokenResult(token, error)
+            .put("code", code)
+            .put("redirect_uri", CALLBACK_URI)
+            .put("code_verifier", codeVerifier)
+        val responseText = try {
+            request(TOKEN_EXCHANGE_URL, "POST", null, body)
+        } catch (failure: SyncHttpException) {
+            val workerError = try {
+                JSONObject(failure.body).optString("error")
+                    .takeIf { it.isNotBlank() && it != "null" }
+            } catch (_: Throwable) {
+                null
+            }
+            throw IllegalStateException(
+                workerError ?: "OAuth exchange service returned HTTP ${failure.status}."
+            )
+        }
+        val response = try {
+            JSONObject(responseText)
+        } catch (_: Throwable) {
+            throw IllegalStateException(
+                "OAuth exchange service returned an invalid response. Deploy the Worker script " +
+                    "and configure GITHUB_CLIENT_SECRET."
+            )
+        }
+        return response.optString("access_token")
+            .takeIf { it.isNotBlank() && it != "null" }
+            ?: throw IllegalStateException(
+                response.optString("error").ifBlank { "Cloudflare did not return a GitHub token." }
+            )
     }
 
     fun getUser(token: String): GitHubUser {

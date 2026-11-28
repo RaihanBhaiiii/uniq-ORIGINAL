@@ -6,9 +6,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.format.DateUtils
+import android.util.Base64
 import com.uniqbrowser.SecureStore
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -28,7 +31,7 @@ data class RemoteDevice(
 
 data class ReceivedTab(val url: String, val title: String, val from: String)
 
-// Drives GitHub sync for the active profile: device flow sign-in, the private gist,
+// Drives GitHub sync for the active profile: OAuth sign-in, the private gist,
 // merge/tombstone resolution, debounced pushes and the 45-second pull cycle. All network
 // calls run on background threads in the app process, never inside the WebView.
 class BrowserSyncManager(
@@ -49,17 +52,6 @@ class BrowserSyncManager(
     private var errorText = ""
 
     private var started = false
-
-    @Volatile
-    private var deviceFlowCancelled = false
-
-    // Every sign-in attempt gets a generation number; a newer attempt (or a cancel)
-    // makes older polling threads stop touching the account.
-    @Volatile
-    private var flowGeneration = 0
-
-    @Volatile
-    private var pollingActive = false
 
     private var vaultPassphrase: String? = null
     private val main = Handler(Looper.getMainLooper())
@@ -119,7 +111,6 @@ class BrowserSyncManager(
         if (started) return
         started = true
         schedulePeriodic()
-        resumePendingSignIn()
         pullNow()
     }
 
@@ -207,153 +198,117 @@ class BrowserSyncManager(
         schedulePush()
     }
 
-    // ------------------------------------------------------------- device flow
+    // ------------------------------------------------------------- OAuth + PKCE
 
-    fun startDeviceFlow(
-        onCode: (DeviceCode) -> Unit,
+    fun beginOAuthFlow(): String {
+        val verifier = randomOAuthValue()
+        val state = randomOAuthValue()
+        val challenge = Base64.encodeToString(
+            MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII)),
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
+        val sealedVerifier = SecureStore.seal(verifier)
+        val storedVerifier = if (sealedVerifier.isNotBlank()) {
+            "sealed:$sealedVerifier"
+        } else {
+            // Short-lived fallback in app-private profile preferences if Keystore is unavailable.
+            "plain:$verifier"
+        }
+        prefs.edit()
+            .putString(KEY_OAUTH_STATE, state)
+            .putString(KEY_OAUTH_VERIFIER, storedVerifier)
+            .putLong(KEY_OAUTH_STARTED_AT, System.currentTimeMillis())
+            .apply()
+        return GitHubClient.authorizationUrl(state, challenge)
+    }
+
+    fun cancelOAuthFlow() {
+        clearPendingOAuth()
+    }
+
+    fun completeOAuthCallback(
+        code: String?,
+        state: String?,
+        oauthError: String?,
         onError: (String) -> Unit,
         onDone: () -> Unit
     ) {
-        flowGeneration += 1
-        val generation = flowGeneration
-        deviceFlowCancelled = false
-        thread(name = "uniq-device-flow") {
-            val code = try {
-                GitHubClient.requestDeviceCode()
+        val expectedState = prefs.getString(KEY_OAUTH_STATE, "").orEmpty()
+        val storedVerifier = prefs.getString(KEY_OAUTH_VERIFIER, "").orEmpty()
+        val startedAt = prefs.getLong(KEY_OAUTH_STARTED_AT, 0L)
+        clearPendingOAuth()
+
+        fun fail(message: String) {
+            main.post { onError(message) }
+        }
+
+        val stateMatches = expectedState.isNotBlank() && !state.isNullOrBlank() &&
+            MessageDigest.isEqual(
+                expectedState.toByteArray(Charsets.UTF_8),
+                state.toByteArray(Charsets.UTF_8)
+            )
+        if (!stateMatches) {
+            fail("GitHub sign-in could not be verified. Try again.")
+            return
+        }
+        if (System.currentTimeMillis() - startedAt !in 0..OAUTH_TIMEOUT_MS) {
+            fail("That GitHub sign-in expired. Start again.")
+            return
+        }
+        if (!oauthError.isNullOrBlank()) {
+            fail(if (oauthError == "access_denied") {
+                "Sign-in was cancelled on GitHub."
+            } else {
+                "GitHub sign-in failed: $oauthError"
+            })
+            return
+        }
+        if (code.isNullOrBlank()) {
+            fail("GitHub did not return an authorization code. Try again.")
+            return
+        }
+        val verifier = when {
+            storedVerifier.startsWith("sealed:") ->
+                SecureStore.open(storedVerifier.removePrefix("sealed:"))
+            storedVerifier.startsWith("plain:") -> storedVerifier.removePrefix("plain:")
+            else -> null
+        }
+        if (verifier.isNullOrBlank()) {
+            fail("The sign-in could not be resumed securely. Start again.")
+            return
+        }
+
+        thread(name = "uniq-oauth-exchange") {
+            try {
+                val token = GitHubClient.exchangeAuthorizationCode(code, verifier)
+                val failure = finishSignIn(token)
+                main.post { if (failure == null) onDone() else onError(failure) }
             } catch (t: Throwable) {
                 val message = describe(t)
                 main.post { onError(message) }
-                return@thread
             }
-            savePendingFlow(code)
-            main.post { onCode(code) }
-            pollForToken(code, generation, onError, onDone)
         }
     }
 
-    // Signing in has to survive the user leaving Uniq to approve the code on GitHub (or
-    // Android reclaiming the process): the pending device code is remembered and polling
-    // picks it up again on the next start.
-    fun resumePendingSignIn() {
-        if (isSignedIn()) {
-            clearPendingFlow()
-            return
-        }
-        if (pollingActive) return
-        val code = loadPendingFlow() ?: return
-        flowGeneration += 1
-        val generation = flowGeneration
-        deviceFlowCancelled = false
-        thread(name = "uniq-device-flow-resume") {
-            pollForToken(code, generation, {}, {})
-        }
+    private fun randomOAuthValue(): String {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        return Base64.encodeToString(
+            bytes,
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
     }
 
-    private fun pollForToken(
-        code: DeviceCode,
-        generation: Int,
-        onError: (String) -> Unit,
-        onDone: () -> Unit
-    ) {
-        pollingActive = true
-        try {
-            var interval = code.interval.coerceAtLeast(5).toLong()
-            val startedAt = System.currentTimeMillis()
-            while (generation == flowGeneration && !deviceFlowCancelled &&
-                System.currentTimeMillis() - startedAt < code.expiresIn * 1000L
-            ) {
-                try {
-                    Thread.sleep(interval * 1000L)
-                } catch (_: InterruptedException) {
-                    return
-                }
-                if (generation != flowGeneration || deviceFlowCancelled) return
-                val result = try {
-                    GitHubClient.pollDeviceToken(code.deviceCode)
-                } catch (t: Throwable) {
-                    val message = describe(t)
-                    main.post { onError(message) }
-                    return
-                }
-                val granted = result.token
-                if (!granted.isNullOrBlank()) {
-                    clearPendingFlow()
-                    val failure = finishSignIn(granted)
-                    main.post { if (failure == null) onDone() else onError(failure) }
-                    return
-                }
-                when (result.error) {
-                    "authorization_pending" -> Unit
-                    "slow_down" -> interval += 5
-                    "expired_token" -> {
-                        clearPendingFlow()
-                        main.post { onError("That code expired. Start again for a new one.") }
-                        return
-                    }
-                    "access_denied" -> {
-                        clearPendingFlow()
-                        main.post { onError("Sign-in was cancelled on GitHub.") }
-                        return
-                    }
-                    else -> {
-                        main.post {
-                            onError("GitHub said: " + (result.error ?: "unknown error"))
-                        }
-                        return
-                    }
-                }
-            }
-            if (generation == flowGeneration && !deviceFlowCancelled) {
-                clearPendingFlow()
-                main.post { onError("That code expired. Start again for a new one.") }
-            }
-        } finally {
-            if (generation == flowGeneration) pollingActive = false
-        }
-    }
-
-    fun cancelDeviceFlow() {
-        deviceFlowCancelled = true
-        clearPendingFlow()
-    }
-
-    private fun savePendingFlow(code: DeviceCode) {
-        val payload = JSONObject()
-            .put("device_code", code.deviceCode)
-            .put("interval", code.interval)
-            .put("expires_at", System.currentTimeMillis() + code.expiresIn * 1000L)
-        prefs.edit().putString(KEY_PENDING_FLOW, payload.toString()).apply()
-    }
-
-    private fun loadPendingFlow(): DeviceCode? {
-        val raw = prefs.getString(KEY_PENDING_FLOW, null) ?: return null
-        return try {
-            val json = JSONObject(raw)
-            val device = json.optString("device_code")
-            if (device.isBlank()) return null
-            val expiresAt = json.optLong("expires_at")
-            if (expiresAt in 1..System.currentTimeMillis()) {
-                clearPendingFlow()
-                return null
-            }
-            DeviceCode(
-                deviceCode = device,
-                userCode = "",
-                verificationUri = "https://github.com/login/device",
-                expiresIn = 900,
-                interval = json.optInt("interval", 5)
-            )
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun clearPendingFlow() {
-        prefs.edit().remove(KEY_PENDING_FLOW).apply()
+    private fun clearPendingOAuth() {
+        prefs.edit()
+            .remove(KEY_OAUTH_STATE)
+            .remove(KEY_OAUTH_VERIFIER)
+            .remove(KEY_OAUTH_STARTED_AT)
+            .apply()
     }
 
     fun signOut() {
-        cancelDeviceFlow()
+        clearPendingOAuth()
         prefs.edit()
             .remove(KEY_TOKEN)
             .remove(KEY_LOGIN)
@@ -1120,9 +1075,12 @@ class BrowserSyncManager(
         private const val POLL_MS = 45_000L
         private const val PUSH_DELAY_MS = 3_000L
         private const val HISTORY_LIMIT = 1_000
+        private const val OAUTH_TIMEOUT_MS = 10L * 60L * 1000L
 
         private const val PLAIN_PREFIX = "plain:"
-        private const val KEY_PENDING_FLOW = "sync_pending_flow"
+        private const val KEY_OAUTH_STATE = "sync_oauth_state"
+        private const val KEY_OAUTH_VERIFIER = "sync_oauth_verifier"
+        private const val KEY_OAUTH_STARTED_AT = "sync_oauth_started_at"
         private const val KEY_TOKEN = "sync_token"
         private const val KEY_LOGIN = "sync_login"
         private const val KEY_NAME = "sync_name"

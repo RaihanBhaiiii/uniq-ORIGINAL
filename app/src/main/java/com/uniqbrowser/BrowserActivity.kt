@@ -81,7 +81,6 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.uniqbrowser.sync.BrowserSyncManager
-import com.uniqbrowser.sync.DeviceCode
 import com.uniqbrowser.sync.ProfileStore
 import com.uniqbrowser.sync.ReceivedTab
 import org.json.JSONArray
@@ -242,8 +241,6 @@ class BrowserActivity : Activity() {
     private var sync: BrowserSyncManager? = null
     private var avatarButton: FrameLayout? = null
     private var accountPageView: View? = null
-    private var signInPage: View? = null
-    private var signInWebView: WebView? = null
     private var avatarBitmap: Bitmap? = null
     private var syncStatusView: TextView? = null
 
@@ -323,7 +320,10 @@ class BrowserActivity : Activity() {
         sync = BrowserSyncManager(applicationContext, prefs, createSyncListener())
         renderAvatar()
         sync?.avatarUrl()?.takeIf { it.isNotBlank() }?.let { loadAvatar(it) }
-        val startUrl = intent?.data?.toString()
+        val initialIntent = intent
+        val initialData = initialIntent?.data
+        val isOAuthCallback = isGitHubOAuthCallback(initialData)
+        val startUrl = if (isOAuthCallback) null else initialData?.toString()
         if (standaloneMode && startUrl.isNullOrBlank()) {
             finish()
             return
@@ -342,6 +342,7 @@ class BrowserActivity : Activity() {
         if (!startUrl.isNullOrBlank()) pendingUrl = startUrl
         startBlocker()
         if (!standaloneMode) sync?.start()
+        if (isOAuthCallback && initialIntent != null) handleGitHubOAuthCallback(initialIntent)
     }
 
     private fun applySystemBars() {
@@ -4652,6 +4653,45 @@ class BrowserActivity : Activity() {
         if (!standaloneMode) sync?.start()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (handleGitHubOAuthCallback(intent)) return
+        val url = intent.data?.toString().orEmpty()
+        if (url.startsWith("http://") || url.startsWith("https://")) openInNewTab(url)
+    }
+
+    private fun isGitHubOAuthCallback(uri: Uri?): Boolean =
+        uri?.scheme == "com.uniqbrowser" && uri.host == "oauth" && uri.path == "/callback"
+
+    private fun handleGitHubOAuthCallback(intent: Intent): Boolean {
+        val uri = intent.data ?: return false
+        if (!isGitHubOAuthCallback(uri)) return false
+        intent.data = null
+        setIntent(intent)
+
+        val manager = sync
+        if (manager == null) {
+            Toast.makeText(this, "Could not finish GitHub sign-in. Reopen Uniq and try again.",
+                Toast.LENGTH_LONG).show()
+            return true
+        }
+        manager.completeOAuthCallback(
+            code = uri.getQueryParameter("code"),
+            state = uri.getQueryParameter("state"),
+            oauthError = uri.getQueryParameter("error"),
+            onError = { message ->
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                refreshAccountPage()
+            },
+            onDone = {
+                Toast.makeText(this, "Signed in to GitHub", Toast.LENGTH_SHORT).show()
+                refreshAccountPage()
+            }
+        )
+        return true
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && !standaloneMode) sync?.onWindowFocused()
@@ -5112,15 +5152,6 @@ class BrowserActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        val signInWeb = signInWebView
-        if (signInWeb != null) {
-            if (signInWeb.canGoBack()) {
-                signInWeb.goBack()
-            } else {
-                closeGitHubSignInPage()
-            }
-            return
-        }
         if (accountPageView != null) {
             closeAccountPage()
             return
@@ -5323,118 +5354,17 @@ class BrowserActivity : Activity() {
         hideSuggestions()
         hideKeyboard()
         if (::address.isInitialized) address.clearFocus()
-        destroySignInPage()
         val page = buildAccountPage()
         accountPageView = page
         showFullScreenPage(page)
     }
 
     private fun refreshAccountPage() {
-        // Leave an in-progress in-app GitHub page alone; onDone closes it and shows the
-        // signed-in account page.
-        if (signInPage != null) return
         if (accountPageView != null) openAccountPage()
-    }
-
-    // GitHub's device verification page opens inside Uniq, so signing in never leaves the
-    // app. The page is approved in this WebView while the background poll finishes the
-    // sign-in and returns to the account page.
-    private fun openGitHubSignInPage(code: DeviceCode) {
-        copyToClipboard("Device code", code.userCode)
-        destroySignInPage()
-        val column = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bg)
-        }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(4), dp(12), dp(4))
-        }
-        header.addView(
-            iconButton(R.drawable.ic_arrow_back) { closeGitHubSignInPage() },
-            LinearLayout.LayoutParams(dp(40), dp(40))
-        )
-        header.addView(TextView(this).apply {
-            text = "Sign in to GitHub"
-            textSize = 17f
-            setTextColor(fg)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setPadding(dp(6), 0, 0, 0)
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        header.addView(TextView(this).apply {
-            text = code.userCode
-            textSize = 14f
-            setTextColor(accent)
-            typeface = Typeface.create("monospace", Typeface.BOLD)
-            background = rounded(surface, dp(14))
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-            isClickable = true
-            setOnClickListener { copyToClipboard("Device code", code.userCode) }
-        }, LinearLayout.LayoutParams(-2, -2))
-        column.addView(header, LinearLayout.LayoutParams(-1, -2))
-        column.addView(TextView(this).apply {
-            text = "The code is copied. Paste it on this page and approve Uniq \u2014 " +
-                "everything stays inside the app."
-            textSize = 12f
-            setTextColor(muted)
-            setPadding(dp(16), 0, dp(16), dp(8))
-        }, LinearLayout.LayoutParams(-1, -2))
-        val web = WebView(this).apply {
-            setBackgroundColor(bg)
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.javaScriptCanOpenWindowsAutomatically = false
-            settings.mediaPlaybackRequiresUserGesture = true
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView?,
-                    request: WebResourceRequest
-                ): Boolean {
-                    val target = request.url.toString()
-                    if (target.startsWith("http://") || target.startsWith("https://")) return false
-                    return openExternally(Intent(Intent.ACTION_VIEW, request.url))
-                }
-            }
-            loadUrl(code.verificationUri)
-        }
-        signInWebView = web
-        column.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
-        signInPage = column
-        showFullScreenPage(column)
-    }
-
-    private fun destroySignInPage() {
-        val web = signInWebView
-        signInWebView = null
-        signInPage = null
-        if (web == null) return
-        try {
-            web.stopLoading()
-            (web.parent as? android.view.ViewGroup)?.removeView(web)
-            web.destroy()
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun closeGitHubSignInPage() {
-        if (signInPage == null && signInWebView == null) return
-        destroySignInPage()
-        if (accountPageView != null) {
-            openAccountPage()
-        } else {
-            topBar.visibility = if (standaloneMode) View.GONE else View.VISIBLE
-            topBar.translationY = 0f
-            toolbarHidden = false
-            hideAccum = 0
-            renderActiveTab()
-        }
     }
 
     private fun closeAccountPage() {
         if (accountPageView == null) return
-        destroySignInPage()
         accountPageView = null
         topBar.visibility = if (standaloneMode) View.GONE else View.VISIBLE
         topBar.translationY = 0f
@@ -5591,7 +5521,7 @@ class BrowserActivity : Activity() {
                     "ever typed into Uniq."
             ))
             column.addView(actionButton("Sign in with GitHub") {
-                startSignInFlow(slot)
+                startGitHubOAuthSignIn(slot)
             }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
         }
 
@@ -5650,81 +5580,30 @@ class BrowserActivity : Activity() {
         return row
     }
 
-    private fun startSignInFlow(slot: LinearLayout) {
+    private fun startGitHubOAuthSignIn(slot: LinearLayout? = null) {
         val manager = sync ?: return
-        slot.removeAllViews()
-        slot.addView(bodyText("Contacting GitHub\u2026"))
-        manager.startDeviceFlow(
-            onCode = { code ->
-                runOnUiThread {
-                    slot.removeAllViews()
-                    slot.addView(sectionLabel("DEVICE CODE"))
-                    val codeRow = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        background = rounded(surface, dp(16))
-                        setPadding(dp(18), dp(14), dp(10), dp(14))
-                    }
-                    codeRow.addView(TextView(this).apply {
-                        text = code.userCode
-                        textSize = 26f
-                        letterSpacing = 0.16f
-                        setTextColor(accent)
-                        typeface = Typeface.create("monospace", Typeface.BOLD)
-                        setTextIsSelectable(true)
-                    }, LinearLayout.LayoutParams(0, -2, 1f))
-                    codeRow.addView(TextView(this).apply {
-                        text = "Copy"
-                        textSize = 13f
-                        setTextColor(accent)
-                        typeface = Typeface.DEFAULT_BOLD
-                        setPadding(dp(12), dp(8), dp(12), dp(8))
-                        isClickable = true
-                        setOnClickListener {
-                            copyToClipboard("Device code", code.userCode)
-                            Toast.makeText(this@BrowserActivity, "Code copied", Toast.LENGTH_SHORT)
-                                .show()
-                        }
-                    })
-                    slot.addView(codeRow, LinearLayout.LayoutParams(-1, -2))
-                    slot.addView(bodyText(
-                        "The code is copied. Open GitHub, enter it there and approve. You can " +
-                            "leave Uniq \u2014 this page finishes signing in when you come back."
-                    ))
-                    slot.addView(actionButton("Sign in on GitHub") {
-                        openGitHubSignInPage(code)
-                    }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
-                    slot.addView(bodyText("Waiting for GitHub\u2026"))
-                    openGitHubSignInPage(code)
-                }
-            },
-            onError = { message ->
-                runOnUiThread {
-                    if (signInPage != null) {
-                        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-                        closeGitHubSignInPage()
-                    }
-                    slot.removeAllViews()
-                    slot.addView(TextView(this).apply {
-                        text = message
-                        textSize = 13f
-                        setTextColor(Color.rgb(217, 48, 37))
-                        setPadding(dp(4), dp(8), dp(4), dp(8))
-                    })
-                    slot.addView(actionButton("Try again") { startSignInFlow(slot) },
-                        LinearLayout.LayoutParams(-1, -2))
-                }
-            },
-            onDone = {
-                runOnUiThread {
-                    avatarBitmap = null
-                    renderAvatar()
-                    sync?.avatarUrl()?.takeIf { it.isNotBlank() }?.let { loadAvatar(it) }
-                    if (signInPage != null) closeGitHubSignInPage() else refreshAccountPage()
-                    Toast.makeText(this, "Signed in to GitHub", Toast.LENGTH_SHORT).show()
-                }
+        try {
+            val authorizationUrl = manager.beginOAuthFlow()
+            slot?.removeAllViews()
+            slot?.addView(bodyText("Continue in GitHub and approve Uniq. You will return here when done."))
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authorizationUrl)))
+        } catch (t: Throwable) {
+            manager.cancelOAuthFlow()
+            val message = t.message ?: "Could not open GitHub sign-in."
+            if (slot != null) {
+                slot.removeAllViews()
+                slot.addView(TextView(this).apply {
+                    text = message
+                    textSize = 13f
+                    setTextColor(Color.rgb(217, 48, 37))
+                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                })
+                slot.addView(actionButton("Try again") { startGitHubOAuthSignIn(slot) },
+                    LinearLayout.LayoutParams(-1, -2))
+            } else {
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             }
-        )
+        }
     }
 
     private fun showProfilePopover() {
@@ -5993,111 +5872,13 @@ class BrowserActivity : Activity() {
                 "are uploaded, so GitHub only ever stores ciphertext."
         ))
         panel.addView(bodyText(
-            "Signing in opens github.com/login/device and shows an 8-character code. No GitHub " +
-                "password is ever typed into Uniq."
+            "GitHub opens in your browser so you can sign in and approve Uniq, then returns you " +
+                "to the app. Your GitHub password is never entered into Uniq."
         ))
         panel.addView(actionButton("Sign in with GitHub") {
             hideOverlay(overlay)
-            startDeviceFlowUi()
+            startGitHubOAuthSignIn()
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
-        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
-        animatePanelIn(panel)
-        showOverlay(overlay)
-    }
-
-    private fun startDeviceFlowUi() {
-        val manager = sync ?: return
-        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bg)
-            setPadding(dp(20), dp(18), dp(20), dp(20))
-        }
-        overlay.setOnClickListener {
-            manager.cancelDeviceFlow()
-            hideOverlay(overlay)
-        }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(TextView(this).apply {
-            text = "Sign in with GitHub"
-            textSize = 20f
-            setTextColor(fg)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        header.addView(glyphButton("\u2715") {
-            manager.cancelDeviceFlow()
-            hideOverlay(overlay)
-        }, LinearLayout.LayoutParams(dp(40), dp(40)))
-        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
-
-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(bodyText("Contacting GitHub\u2026"))
-        panel.addView(body, LinearLayout.LayoutParams(-1, -2))
-
-        manager.startDeviceFlow(
-            onCode = { code ->
-                body.removeAllViews()
-                body.addView(TextView(this).apply {
-                    text = "Enter this code on GitHub to finish signing in:"
-                    textSize = 14f
-                    setTextColor(fg)
-                    setPadding(0, dp(4), 0, dp(12))
-                })
-                val codeRow = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    background = rounded(surface, dp(14))
-                    setPadding(dp(16), dp(12), dp(10), dp(12))
-                }
-                codeRow.addView(TextView(this).apply {
-                    text = code.userCode
-                    textSize = 24f
-                    letterSpacing = 0.16f
-                    setTextColor(accent)
-                    typeface = Typeface.create("monospace", Typeface.BOLD)
-                    setTextIsSelectable(true)
-                }, LinearLayout.LayoutParams(0, -2, 1f))
-                codeRow.addView(TextView(this).apply {
-                    text = "Copy"
-                    textSize = 13f
-                    setTextColor(accent)
-                    typeface = Typeface.DEFAULT_BOLD
-                    setPadding(dp(10), dp(6), dp(10), dp(6))
-                    isClickable = true
-                    setOnClickListener { copyToClipboard("Device code", code.userCode) }
-                })
-                body.addView(codeRow, LinearLayout.LayoutParams(-1, -2))
-                body.addView(bodyText(
-                    "Waiting for GitHub\u2026 This closes by itself once you approve the code. " +
-                        "An interval of " + code.interval + "s is used between checks."
-                ))
-                openInNewTab(code.verificationUri)
-            },
-            onError = { message ->
-                body.removeAllViews()
-                body.addView(TextView(this).apply {
-                    text = message
-                    textSize = 14f
-                    setTextColor(Color.rgb(217, 48, 37))
-                    setPadding(0, dp(4), 0, dp(12))
-                })
-                body.addView(actionButton("Try again") {
-                    hideOverlay(overlay)
-                    startDeviceFlowUi()
-                }, LinearLayout.LayoutParams(-1, -2))
-            },
-            onDone = {
-                hideOverlay(overlay)
-                avatarBitmap = null
-                renderAvatar()
-                sync?.avatarUrl()?.takeIf { it.isNotBlank() }?.let { loadAvatar(it) }
-                showManageSyncPanel()
-            }
-        )
-
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
         animatePanelIn(panel)
         showOverlay(overlay)

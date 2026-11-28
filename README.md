@@ -18,7 +18,7 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Per-site camera, microphone, and location permissions with a remembered Allow/Block choice per site, a Site permissions screen to review or reset them, and a Safety check that reviews Safe Browsing, blocking, stale permissions, saved logins, and the WebView version.
 - A local password store: Uniq offers to save a login when a form is submitted, autofills it on the next visit, and keeps it encrypted with a key held by the Android Keystore.
 - Chrome-style profiles: a top-right avatar opens a profile popover with the GitHub account, live sync status, Passwords & Autofill, Tabs from other devices, Sign out, other profiles, and Add Profile. Each profile has fully separate local data and its own GitHub account.
-- Serverless GitHub sync through the OAuth device flow and a private Gist: no backend, no client secret. Signing in shows an 8-character code, opens github.com/login/device, and stores the token encrypted with the Android Keystore.
+- GitHub browser sign-in with OAuth authorization code + PKCE: approve Uniq on GitHub and return to the app automatically, with no device code to copy or paste. A Cloudflare Worker exchanges only the temporary authorization code; ordinary sync stays direct to GitHub.
 - Sync categories with tombstones: Bookmarks, History (latest 1,000), Open Tabs, Passwords & Autofill, and Settings, merged by id and `updatedAt` so deletions propagate. Pushes are debounced by 3 seconds; pulls happen at startup, on window focus, and every 45 seconds.
 - Zero-knowledge password sync: a Sync Passphrase derives an AES-256-GCM key (PBKDF2-HMAC-SHA256) on the device, so only ciphertext reaches the Gist. The passphrase is never stored or uploaded.
 - Tabs from other devices lists open tabs per synced device, and Send to your devices (long-press the address bar) delivers a tab that opens on the target device.
@@ -68,9 +68,11 @@ The APK is produced at `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## GitHub sync setup
 
-Sync uses one public OAuth client id for the device flow (`Ov23li6Z4OndP3Z85mEW`), the `gist` scope, and a private Gist named `browser-sync-v1.json`. Nothing needs to be deployed or configured: sign in from the avatar menu, approve the code on GitHub, and Uniq creates the Gist the first time.
+Sync uses the public OAuth client id (`Ov23li6Z4OndP3Z85mEW`), the `gist` scope, and a private Gist named `browser-sync-v1.json`. Sign-in opens GitHub in the browser using authorization code + PKCE and returns through `com.uniqbrowser://oauth/callback`; users do not enter a device code.
 
-Only the OAuth client id is public; there is no client secret anywhere in the app or this repository. All GitHub requests run from the app process, not from page JavaScript.
+Before using OAuth sign-in, deploy the Worker under [`cloudflare/uniq-github-oauth`](cloudflare/uniq-github-oauth/README.md), add the OAuth app's client secret in Cloudflare as the Worker secret `GITHUB_CLIENT_SECRET`, and set the GitHub OAuth app's **Authorization callback URL** to exactly `com.uniqbrowser://oauth/callback`. Never add the secret to this repository or the APK.
+
+The Worker at `https://uniq-github-oauth.tipuraihanff.workers.dev/exchange` is used only to exchange the short-lived authorization code for an access token. Sync data and all Gist operations (bookmarks, history, settings, tabs, and encrypted password-vault data) continue to go directly from the app to GitHub's API. Requests run in the app process, not from page JavaScript. The Gist is private to the user's GitHub account.
 
 Data written to the Gist:
 
