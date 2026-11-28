@@ -51,6 +51,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
@@ -219,6 +220,7 @@ class BrowserActivity : Activity() {
     private var refreshIndicator: View? = null
     private var pullTracking = false
     private var pullRevealOnly = false
+    private var pullRefreshing = false
     private var pullStartY = 0f
     private var pullDistance = 0f
 
@@ -1122,7 +1124,9 @@ class BrowserActivity : Activity() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     this@BrowserActivity.progress.visibility = View.GONE
-                    hideRefreshIndicator()
+                    if (tabs.getOrNull(activeTab) === tab) {
+                        hideRefreshIndicator()
+                    }
                     // Coming back to a page that had to be loaded again: put the reader where
                     // they left it instead of at the top of the site.
                     val savedScroll = url?.let { tab.scrollByUrl.remove(it) }
@@ -1131,6 +1135,17 @@ class BrowserActivity : Activity() {
                     }
                     if (url != null) injectPageRules(view, url)
                     if (url != null && !tab.incognito) recordHistory(url, tab.title)
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: android.webkit.WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame == true && tabs.getOrNull(activeTab) === tab && pullRefreshing) {
+                        hideRefreshIndicator()
+                    }
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -1594,16 +1609,19 @@ class BrowserActivity : Activity() {
                 pullTracking = false
                 pullDistance = 0f
                 if (shouldReload) {
+                    pullRefreshing = true
                     view.reload()
                     Toast.makeText(this, "Reloading", Toast.LENGTH_SHORT).show()
+                } else {
+                    hideRefreshIndicator()
                 }
-                hideRefreshIndicator()
             }
         }
     }
 
     private fun hideRefreshIndicator() {
         val indicator = refreshIndicator ?: return
+        pullRefreshing = false
         indicator.visibility = View.GONE
         indicator.translationY = 0f
         indicator.alpha = 1f
@@ -2538,11 +2556,11 @@ class BrowserActivity : Activity() {
             }
             val delta = scrollY - oldScrollY
             if (delta > 0) {
-                hideAccum = (hideAccum + delta).coerceAtMost(dp(16))
-                if (hideAccum >= dp(16) && scrollY > topBarHeight) hideToolbar()
+                hideAccum = (hideAccum + delta).coerceAtMost(dp(48))
+                if (hideAccum >= dp(48) && scrollY > topBarHeight) hideToolbar()
             } else if (delta < 0) {
-                hideAccum = (hideAccum + delta).coerceAtMost(0)
-                if (hideAccum <= -dp(16)) showToolbar()
+                hideAccum = (hideAccum + delta).coerceAtLeast(-dp(36))
+                if (hideAccum <= -dp(36)) showToolbar()
             }
         }
     }
@@ -2595,8 +2613,8 @@ class BrowserActivity : Activity() {
             topBar.translationY = -topBarHeight.toFloat()
         }
         toolbarAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 190L
-            interpolator = DecelerateInterpolator()
+            duration = if (hidden) 240L else 340L
+            interpolator = if (hidden) DecelerateInterpolator(1.4f) else OvershootInterpolator(1.08f)
             addUpdateListener { animator ->
                 val t = animator.animatedFraction
                 if (hidden) {
