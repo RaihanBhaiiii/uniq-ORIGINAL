@@ -975,7 +975,10 @@ class BrowserActivity : Activity() {
             hideKeyboard()
         }
         address.visibility = if (home) View.GONE else View.VISIBLE
+        // The new-tab (+) button belongs to open pages and the account avatar belongs to
+        // the home page. Neither follows the reader onto the other screen.
         newTabButton?.visibility = if (home) View.GONE else View.VISIBLE
+        avatarButton?.visibility = if (home) View.VISIBLE else View.GONE
         homeSpacer?.visibility = if (home) View.VISIBLE else View.GONE
         // The new-tab canvas runs edge to edge, status bar and toolbar included.
         val chrome = if (home) ntpBg else bg
@@ -1949,7 +1952,16 @@ class BrowserActivity : Activity() {
     // No layout transitions here: they re-animate the whole row on each visibility change.
     private fun setToolbarControlsVisible(visible: Boolean) {
         if (!::toolbarRow.isInitialized) return
-        val controls = listOfNotNull(homeButton, newTabButton, tabsButton, moreButton, avatarButton)
+        // Only reveal the controls that belong to the current screen, so the animation
+        // never brings back a button the page hides.
+        val onHome = tabs.getOrNull(activeTab)?.url.isBlank() == true
+        val controls = listOfNotNull(
+            homeButton,
+            newTabButton?.takeIf { !onHome },
+            tabsButton,
+            moreButton,
+            avatarButton?.takeIf { onHome }
+        )
         if (controls.isEmpty()) return
         val bases = controls.map { view ->
             val width = when (view) {
@@ -2564,31 +2576,103 @@ class BrowserActivity : Activity() {
 
     private fun showSidebar() {
         val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
-        val panelWidth = minOf(dp(300), (resources.displayMetrics.widthPixels * 0.84f).toInt())
+        val panelWidth = minOf(dp(302), (resources.displayMetrics.widthPixels * 0.86f).toInt())
+        // A small floating card, the way Chrome's menu sits over the page instead of
+        // taking the whole side of the screen.
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
-            setPadding(dp(18), dp(18), dp(18), dp(12))
-            elevation = dp(8).toFloat()
+            setPadding(dp(12), dp(12), dp(12), dp(10))
+            background = rounded(bg, dp(28))
+            clipToOutline = true
+            elevation = dp(14).toFloat()
         }
         overlay.setOnClickListener { dismissSidebar(overlay, panel) }
 
-        val header = LinearLayout(this).apply {
+        val tab = tabs.getOrNull(activeTab)
+        val web = tab?.webView
+        val currentPageUrl = tab?.url.orEmpty()
+        val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        header.addView(TextView(this).apply {
-            text = "Settings"
-            textSize = 20f
+        val actionSize = LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(4) }
+        actions.addView(circleAction(R.drawable.ic_arrow_back, web?.canGoBack() == true) {
+            dismissSidebar(overlay, panel)
+            goBack()
+        }, actionSize)
+        actions.addView(circleAction(R.drawable.ic_arrow_forward, web?.canGoForward() == true) {
+            if (web != null && web.canGoForward()) web.goForward()
+        }, actionSize)
+        actions.addView(circleAction(
+            if (pageSaved(KEY_BOOKMARKS, currentPageUrl)) R.drawable.ic_star_filled
+            else R.drawable.ic_star,
+            currentPageUrl.startsWith("http")
+        ) {
+            toggleSavedPage(KEY_BOOKMARKS, "bookmarks")
+            dismissSidebar(overlay, panel)
+        }, actionSize)
+        actions.addView(circleAction(R.drawable.ic_download, true) {
+            dismissSidebar(overlay, panel)
+            showDownloadsPanel()
+        }, actionSize)
+        actions.addView(circleAction(R.drawable.ic_refresh, web != null) {
+            web?.reload()
+            dismissSidebar(overlay, panel)
+        }, actionSize)
+        actions.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        actions.addView(glyphButton("\u2715") { dismissSidebar(overlay, panel) },
+            LinearLayout.LayoutParams(dp(34), dp(34)))
+        panel.addView(actions, LinearLayout.LayoutParams(-1, -2))
+
+        // Account lives in the menu too, above the rest of the list.
+        val manager = sync
+        val signedIn = manager != null && manager.isSignedIn()
+        val accountRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = rounded(surface, dp(18))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                dismissSidebar(overlay, panel)
+                openAccountPage()
+            }
+        }
+        accountRow.addView(
+            buildAvatarView(dp(34)),
+            LinearLayout.LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(10) }
+        )
+        val accountLabels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        accountLabels.addView(TextView(this).apply {
+            text = if (signedIn && manager != null) {
+                manager.accountName().ifBlank { manager.accountLogin() }
+            } else "Guest"
+            textSize = 15f
             setTextColor(fg)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        header.addView(glyphButton("\u2715") { dismissSidebar(overlay, panel) }, LinearLayout.LayoutParams(dp(40), dp(40)))
-        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(-1, -2))
+        accountLabels.addView(TextView(this).apply {
+            text = if (signedIn && manager != null) "@" + manager.accountLogin()
+            else "Tap to sign in"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, 0)
+        }, LinearLayout.LayoutParams(-1, -2))
+        accountRow.addView(accountLabels, LinearLayout.LayoutParams(0, -2, 1f))
+        accountRow.addView(TextView(this).apply {
+            text = "\u203a"
+            textSize = 20f
+            setTextColor(muted)
+        })
+        panel.addView(accountRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(10), 0, dp(8))
+            setPadding(0, dp(6), 0, dp(6))
         }
 
         val toggleRow = LinearLayout(this).apply {
@@ -2862,10 +2946,28 @@ class BrowserActivity : Activity() {
         scroll.addView(body)
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        overlay.addView(panel, FrameLayout.LayoutParams(panelWidth, -1, Gravity.END))
+        overlay.addView(
+            panel,
+            FrameLayout.LayoutParams(panelWidth, -1, Gravity.END or Gravity.TOP).apply {
+                topMargin = dp(54)
+                rightMargin = dp(8)
+                bottomMargin = dp(20)
+            }
+        )
+        // The card unfolds out of the menu button in the top-right corner.
+        panel.pivotX = panelWidth.toFloat()
+        panel.pivotY = 0f
+        panel.scaleX = 0.84f
+        panel.scaleY = 0.84f
+        panel.alpha = 0f
         showOverlay(overlay)
-        panel.translationX = panelWidth.toFloat()
-        panel.animate().translationX(0f).setDuration(200).start()
+        panel.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .alpha(1f)
+            .setDuration(260)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
     }
 
     private fun themeName(mode: Int): String = when (mode) {
@@ -2875,9 +2977,32 @@ class BrowserActivity : Activity() {
     }
 
     private fun dismissSidebar(overlay: View, panel: View) {
-        panel.animate().translationX(panel.width.toFloat()).setDuration(160).withEndAction {
-            hideOverlay(overlay)
-        }.start()
+        panel.animate()
+            .scaleX(0.9f)
+            .scaleY(0.9f)
+            .alpha(0f)
+            .setDuration(150)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction { hideOverlay(overlay) }
+            .start()
+    }
+
+    // Round quick-action button for the menu card; dimmed when there is nothing to do.
+    private fun circleAction(icon: Int, enabled: Boolean, action: () -> Unit): FrameLayout {
+        val frame = FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            alpha = if (enabled) 1f else 0.35f
+            background = circle(surface)
+            setOnClickListener { if (enabled) action() }
+        }
+        frame.addView(ImageView(this).apply {
+            setImageResource(icon)
+            setColorFilter(fg)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+        }, FrameLayout.LayoutParams(-1, -1))
+        return frame
     }
 
     private fun showHistoryPanel() {
