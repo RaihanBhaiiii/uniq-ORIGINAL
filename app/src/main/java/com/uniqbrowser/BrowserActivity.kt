@@ -4829,7 +4829,7 @@ class BrowserActivity : Activity() {
             setPadding(dp(6), dp(4), dp(12), dp(4))
         }
         header.addView(
-            glyphButton("\u2190") { closeGitHubSignInPage() },
+            iconButton(R.drawable.ic_arrow_back) { closeGitHubSignInPage() },
             LinearLayout.LayoutParams(dp(40), dp(40))
         )
         header.addView(TextView(this).apply {
@@ -4934,7 +4934,7 @@ class BrowserActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         header.addView(
-            glyphButton("\u2190") { closeAccountPage() },
+            iconButton(R.drawable.ic_arrow_back) { closeAccountPage() },
             LinearLayout.LayoutParams(dp(40), dp(40))
         )
         header.addView(TextView(this).apply {
