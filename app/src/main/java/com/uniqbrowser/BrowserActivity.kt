@@ -2970,33 +2970,37 @@ class BrowserActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val actionSize = LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(4) }
-        actions.addView(circleAction(R.drawable.ic_arrow_back, web?.canGoBack() == true) {
+        fun addMenuAction(icon: Int, enabled: Boolean, action: () -> Unit) {
+            val slot = FrameLayout(this)
+            slot.addView(
+                circleAction(icon, enabled, action),
+                FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER)
+            )
+            actions.addView(slot, LinearLayout.LayoutParams(0, dp(44), 1f))
+        }
+        addMenuAction(R.drawable.ic_arrow_back, web?.canGoBack() == true) {
             dismissSidebar(overlay, panel)
             goBack()
-        }, actionSize)
-        actions.addView(circleAction(R.drawable.ic_arrow_forward, web?.canGoForward() == true) {
+        }
+        addMenuAction(R.drawable.ic_arrow_forward, web?.canGoForward() == true) {
             if (web != null && web.canGoForward()) web.goForward()
-        }, actionSize)
-        actions.addView(circleAction(
+        }
+        addMenuAction(
             if (pageSaved(KEY_BOOKMARKS, currentPageUrl)) R.drawable.ic_star_filled
             else R.drawable.ic_star,
             currentPageUrl.startsWith("http")
         ) {
             toggleSavedPage(KEY_BOOKMARKS, "bookmarks")
             dismissSidebar(overlay, panel)
-        }, actionSize)
-        actions.addView(circleAction(R.drawable.ic_download, true) {
+        }
+        addMenuAction(R.drawable.ic_download, true) {
             dismissSidebar(overlay, panel)
             showDownloadsPanel()
-        }, actionSize)
-        actions.addView(circleAction(R.drawable.ic_refresh, web != null) {
+        }
+        addMenuAction(R.drawable.ic_refresh, web != null) {
             web?.reload()
             dismissSidebar(overlay, panel)
-        }, actionSize)
-        actions.addView(circleAction(R.drawable.ic_close, true) {
-            dismissSidebar(overlay, panel)
-        }, actionSize)
+        }
         panel.addView(actions, LinearLayout.LayoutParams(-1, -2))
 
         // Account lives in the menu too, above the rest of the list.
