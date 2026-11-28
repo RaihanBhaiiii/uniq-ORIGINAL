@@ -27,6 +27,9 @@ object HomeFeed {
     private const val FEED_URL = "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en"
     private const val MAX_STORIES = 8
     private const val CACHE_MILLIS = 10 * 60 * 1000L
+    private const val TRENDS_URL = "https://trends.google.com/trending/rss?geo=US"
+    private const val MAX_TRENDS = 6
+    private const val TRENDS_CACHE_MILLIS = 30 * 60 * 1000L
     private const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/122.0 Mobile Safari/537.36"
@@ -40,7 +43,64 @@ object HomeFeed {
     @Volatile
     private var cachedAt = 0L
 
+    @Volatile
+    private var cachedTrends: List<String> = emptyList()
+
+    @Volatile
+    private var trendsAt = 0L
+
     fun cachedStories(): List<FeedStory> = cached
+
+    fun cachedTrends(): List<String> = cachedTrends
+
+    /**
+     * What people are searching right now, from the public Google Trends feed. Chrome shows
+     * the same list in the empty omnibox, so the search suggestions open with something
+     * useful before anything has been typed.
+     */
+    fun loadTrends(callback: (List<String>) -> Unit) {
+        val now = System.currentTimeMillis()
+        if (cachedTrends.isNotEmpty() && now - trendsAt < TRENDS_CACHE_MILLIS) {
+            callback(cachedTrends)
+            return
+        }
+        pool.execute {
+            val trends = try {
+                fetchTrends()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            if (trends.isNotEmpty()) {
+                cachedTrends = trends
+                trendsAt = System.currentTimeMillis()
+            }
+            callback(if (trends.isEmpty()) cachedTrends else trends)
+        }
+    }
+
+    private fun fetchTrends(): List<String> {
+        val connection = (URL(TRENDS_URL).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 8000
+            readTimeout = 8000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", USER_AGENT)
+        }
+        val xml = try {
+            connection.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+        } finally {
+            connection.disconnect()
+        }
+        val trends = mutableListOf<String>()
+        val itemPattern = Regex("<item>(.*?)</item>", setOf(RegexOption.DOT_MATCHES_ALL))
+        for (match in itemPattern.findAll(xml)) {
+            val title = tag(match.groupValues[1], "title")?.trim().orEmpty()
+            if (title.isBlank()) continue
+            if (trends.any { it.equals(title, ignoreCase = true) }) continue
+            trends.add(title)
+            if (trends.size >= MAX_TRENDS) break
+        }
+        return trends
+    }
 
     fun load(force: Boolean = false, callback: (List<FeedStory>) -> Unit) {
         val now = System.currentTimeMillis()

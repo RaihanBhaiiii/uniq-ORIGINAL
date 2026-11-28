@@ -262,6 +262,11 @@ class BrowserActivity : Activity() {
     private var toolbarControlsAnimator: ValueAnimator? = null
     private var suggestList: LinearLayout? = null
     private val suggestRows = mutableListOf<LinearLayout>()
+    private var suggestDivider: View? = null
+    private var trendHeader: TextView? = null
+    private var trendList: LinearLayout? = null
+    private val trendRows = mutableListOf<LinearLayout>()
+    private var homeSearchPill: View? = null
 
     // WebView's stock UA carries legacy tokens ("Version/4.0", "; wv") and an old Chrome
     // number, which makes Google serve its ancient basic-HTML results page. Report a plain
@@ -696,6 +701,7 @@ class BrowserActivity : Activity() {
             contentDescription = "Search or type a URL"
             setOnClickListener { openHomeSearch() }
         }
+        homeSearchPill = pill
         pill.addView(TextView(this).apply {
             text = "Search or type a URL"
             textSize = 16f
@@ -941,7 +947,28 @@ class BrowserActivity : Activity() {
     }
 
     private fun openHomeSearch() {
+        // The home pill is halfway down the page, so the omnibox rises into the top bar
+        // instead of just appearing there; the pill fades under the incoming surface.
+        homeSearchPill?.animate()
+            ?.alpha(0f)
+            ?.scaleX(0.94f)
+            ?.scaleY(0.94f)
+            ?.setDuration(180L)
+            ?.start()
         applyHomeChrome(false)
+        if (::address.isInitialized) {
+            address.animate().cancel()
+            address.alpha = 0f
+            address.translationY = dp(18).toFloat()
+            address.scaleX = 0.9f
+            address.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .scaleX(1f)
+                .setDuration(220L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        }
         address.requestFocus()
         showKeyboard()
     }
@@ -1651,8 +1678,10 @@ class BrowserActivity : Activity() {
         if (query.isEmpty()) {
             suggestToken++
             renderSuggestions(recentSuggestions(), "")
+            showTrendingSearches()
             return
         }
+        hideTrendingSearches()
         val token = ++suggestToken
         val task = Runnable { fetchSuggestions(query, token) }
         suggestRunnable = task
@@ -1746,10 +1775,14 @@ class BrowserActivity : Activity() {
     private fun renderSuggestions(items: List<SuggestItem>, query: String) {
         if (!::suggestPanel.isInitialized) return
         if (items.isEmpty()) {
-            suggestPanel.visibility = View.GONE
+            suggestList?.visibility = View.GONE
+            suggestDivider?.visibility = View.GONE
+            updateSuggestPanelVisibility()
             return
         }
         val list = ensureSuggestList()
+        list.visibility = View.VISIBLE
+        suggestDivider?.visibility = View.VISIBLE
         // Reuse the existing rows and only rewrite their text, so new suggestions
         // replace the old ones without rebuilding or re-fading the whole panel.
         while (suggestRows.size < items.size) {
@@ -1783,6 +1816,18 @@ class BrowserActivity : Activity() {
         for (index in items.size until suggestRows.size) {
             suggestRows[index].visibility = View.GONE
         }
+        updateSuggestPanelVisibility()
+    }
+
+    // The panel stays up while either the suggestion list or the trending list has rows.
+    private fun updateSuggestPanelVisibility() {
+        if (!::suggestPanel.isInitialized) return
+        val anyVisible = suggestList?.visibility == View.VISIBLE ||
+            trendList?.visibility == View.VISIBLE
+        if (!anyVisible) {
+            suggestPanel.visibility = View.GONE
+            return
+        }
         if (suggestPanel.visibility != View.VISIBLE) {
             suggestPanel.visibility = View.VISIBLE
             suggestPanel.alpha = 0f
@@ -1794,11 +1839,69 @@ class BrowserActivity : Activity() {
         suggestList?.let { return it }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         suggestPanel.addView(list, LinearLayout.LayoutParams(-1, -2))
-        suggestPanel.addView(
-            View(this).apply { setBackgroundColor(divider) },
-            LinearLayout.LayoutParams(-1, 1)
-        )
+        val dividerView = View(this).apply { setBackgroundColor(divider) }
+        suggestPanel.addView(dividerView, LinearLayout.LayoutParams(-1, 1))
         suggestList = list
+        suggestDivider = dividerView
+        return list
+    }
+
+    // Chrome fills the empty omnibox with what people are searching right now.
+    private fun showTrendingSearches() {
+        if (!::suggestPanel.isInitialized) return
+        val list = ensureTrendList()
+        val header = trendHeader ?: return
+        fun fill(items: List<String>) {
+            if (items.isEmpty() || !searchMode || !address.hasFocus()) {
+                hideTrendingSearches()
+                return
+            }
+            while (trendRows.size < items.size) {
+                val row = buildSuggestionRow()
+                trendRows.add(row)
+                list.addView(row, LinearLayout.LayoutParams(-1, -2))
+            }
+            items.forEachIndexed { index, title ->
+                val row = trendRows[index]
+                (row.getChildAt(0) as TextView).text = title
+                (row.getChildAt(1) as TextView).visibility = View.GONE
+                row.setOnClickListener { pickSuggestion(title) }
+                row.visibility = View.VISIBLE
+            }
+            for (index in items.size until trendRows.size) {
+                trendRows[index].visibility = View.GONE
+            }
+            header.visibility = View.VISIBLE
+            list.visibility = View.VISIBLE
+            updateSuggestPanelVisibility()
+        }
+        val cached = HomeFeed.cachedTrends()
+        if (cached.isNotEmpty()) fill(cached)
+        HomeFeed.loadTrends { items -> runOnUiThread { fill(items) } }
+    }
+
+    private fun hideTrendingSearches() {
+        trendHeader?.visibility = View.GONE
+        trendList?.visibility = View.GONE
+    }
+
+    private fun ensureTrendList(): LinearLayout {
+        trendList?.let { return it }
+        val header = TextView(this).apply {
+            text = "Trending searches"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(dp(18), dp(14), dp(18), dp(6))
+            visibility = View.GONE
+        }
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        suggestPanel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        suggestPanel.addView(list, LinearLayout.LayoutParams(-1, -2))
+        trendHeader = header
+        trendList = list
         return list
     }
 
@@ -1848,6 +1951,7 @@ class BrowserActivity : Activity() {
 
     private fun hideSuggestions() {
         if (::suggestPanel.isInitialized) suggestPanel.visibility = View.GONE
+        hideTrendingSearches()
         suggestToken++
         suggestRunnable?.let { suggestHandler.removeCallbacks(it) }
         suggestRunnable = null
@@ -1901,10 +2005,18 @@ class BrowserActivity : Activity() {
         syncingAddress = false
         address.selectAll()
         setToolbarControlsVisible(false)
+        // The search surface is only the omnibox and its suggestions: no new-tab button
+        // and no account avatar.
+        newTabButton?.visibility = View.GONE
+        hideAvatarNow()
         val scrim = ensureSearchScrim()
+        // Opaque and the same colour as the toolbar, so neither the page nor the home
+        // screen shows through the search and the bar joins the surface seamlessly.
+        scrim.setBackgroundColor(bg)
         scrim.visibility = View.VISIBLE
         scrim.animate().alpha(1f).setDuration(170).start()
         renderSuggestions(recentSuggestions(), "")
+        if (url.isBlank()) showTrendingSearches() else hideTrendingSearches()
         showKeyboard()
     }
 
@@ -1914,6 +2026,12 @@ class BrowserActivity : Activity() {
         hideKeyboard()
         if (!searchMode) return
         searchMode = false
+        if (::address.isInitialized) {
+            address.animate().cancel()
+            address.alpha = 1f
+            address.translationY = 0f
+            address.scaleX = 1f
+        }
         setToolbarControlsVisible(true)
         searchScrim?.let { scrim ->
             scrim.animate().alpha(0f).setDuration(140).withEndAction {
