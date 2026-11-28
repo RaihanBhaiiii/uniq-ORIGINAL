@@ -190,7 +190,7 @@ class BrowserActivity : Activity() {
     )
 
     private data class SiteDecision(
-        val host: String,
+        val origin: String,
         val kind: String,
         val allowed: Boolean,
         val time: Long
@@ -1125,8 +1125,8 @@ class BrowserActivity : Activity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    this@BrowserActivity.progress.visibility = View.GONE
                     if (tabs.getOrNull(activeTab) === tab) {
+                        this@BrowserActivity.progress.visibility = View.GONE
                         hideRefreshIndicator()
                     }
                     // Coming back to a page that had to be loaded again: put the reader where
@@ -1630,7 +1630,7 @@ class BrowserActivity : Activity() {
         val indicator = refreshIndicator ?: return
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                pullTracking = !view.canScrollVertically(-1)
+                pullTracking = !pullRefreshing && !view.canScrollVertically(-1)
                 pullStartY = event.y
                 pullDistance = 0f
                 pullRevealOnly = toolbarHidden
@@ -1649,17 +1649,24 @@ class BrowserActivity : Activity() {
                     indicator.alpha = (pullDistance / dp(140).toFloat()).coerceIn(0.35f, 1f)
                 }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val shouldReload = pullTracking && pullDistance > dp(110) && !pullRevealOnly
+            MotionEvent.ACTION_UP -> {
+                val wasTracking = pullTracking
+                val shouldReload = wasTracking && pullDistance > dp(110) && !pullRevealOnly
                 pullTracking = false
                 pullDistance = 0f
                 if (shouldReload) {
                     pullRefreshing = true
                     view.reload()
                     Toast.makeText(this, "Reloading", Toast.LENGTH_SHORT).show()
-                } else {
+                } else if (wasTracking) {
                     hideRefreshIndicator()
                 }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                val wasTracking = pullTracking
+                pullTracking = false
+                pullDistance = 0f
+                if (wasTracking && !pullRefreshing) hideRefreshIndicator()
             }
         }
     }
@@ -2453,12 +2460,35 @@ class BrowserActivity : Activity() {
     private fun openAddress() {
         val raw = address.text.toString().trim()
         if (raw.isEmpty()) return
+        val externalUri = externalAddressUri(raw)
+        if (externalUri != null) {
+            hideKeyboard()
+            address.clearFocus()
+            if (!openExternally(Intent(Intent.ACTION_VIEW, externalUri))) {
+                Toast.makeText(this, "No app can open this link", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         val target = resolveAddress(raw)
         // Only typed queries are remembered for the empty-state list, never page URLs.
         if (!looksLikeUrl(raw)) recordSearch(raw)
         hideKeyboard()
         address.clearFocus()
         navigate(target)
+    }
+
+    private fun externalAddressUri(raw: String): Uri? {
+        val scheme = raw.substringBefore(':', "")
+        if (!Regex("^[A-Za-z][A-Za-z0-9+.-]*$").matches(scheme) || scheme.contains('.')) return null
+        val normalizedScheme = scheme.lowercase(Locale.ROOT)
+        if (normalizedScheme in setOf("http", "https", "javascript", "data", "file", "content", "about", "blob")) {
+            return null
+        }
+        return try {
+            Uri.parse(raw).takeIf { it.scheme.equals(normalizedScheme, ignoreCase = true) }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun looksLikeUrl(raw: String): Boolean {
@@ -6942,6 +6972,17 @@ class BrowserActivity : Activity() {
 
     // ------------------------------------------------------ site permissions
 
+    private fun permissionOrigin(value: String): String? {
+        val uri = try { Uri.parse(value) } catch (_: Throwable) { return null }
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() } ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        val port = uri.port
+        val defaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+        val formattedHost = if (host.contains(':') && !host.startsWith('[')) "[$host]" else host
+        return "$scheme://$formattedHost" + if (port >= 0 && !defaultPort) ":$port" else ""
+    }
+
     private fun loadSiteDecisions(): MutableList<SiteDecision> {
         val entries = mutableListOf<SiteDecision>()
         val raw = prefs.getString(KEY_SITE_PERMISSIONS, null) ?: return entries
@@ -6949,10 +6990,12 @@ class BrowserActivity : Activity() {
             val array = JSONArray(raw)
             for (index in 0 until array.length()) {
                 val item = array.optJSONObject(index) ?: continue
-                val host = item.optString("host")
+                // Older host-only grants are intentionally ignored: they were broader than
+                // the exact website origin that requested the permission.
+                val origin = permissionOrigin(item.optString("origin")) ?: continue
                 val kind = item.optString("kind")
-                if (host.isBlank() || kind.isBlank()) continue
-                entries.add(SiteDecision(host, kind, item.optBoolean("allowed"), item.optLong("time")))
+                if (kind !in setOf("camera", "microphone", "location")) continue
+                entries.add(SiteDecision(origin, kind, item.optBoolean("allowed"), item.optLong("time")))
             }
         } catch (_: Throwable) {
             entries.clear()
@@ -6965,7 +7008,7 @@ class BrowserActivity : Activity() {
         entries.forEach { entry ->
             array.put(
                 JSONObject()
-                    .put("host", entry.host)
+                    .put("origin", entry.origin)
                     .put("kind", entry.kind)
                     .put("allowed", entry.allowed)
                     .put("time", entry.time)
@@ -6974,16 +7017,16 @@ class BrowserActivity : Activity() {
         prefs.edit().putString(KEY_SITE_PERMISSIONS, array.toString()).apply()
     }
 
-    private fun siteDecision(host: String, kind: String): Boolean? =
+    private fun siteDecision(origin: String, kind: String): Boolean? =
         loadSiteDecisions()
-            .firstOrNull { it.host.equals(host, ignoreCase = true) && it.kind == kind }
+            .firstOrNull { it.origin.equals(origin, ignoreCase = true) && it.kind == kind }
             ?.allowed
 
-    private fun rememberSiteDecision(host: String, kind: String, allowed: Boolean) {
+    private fun rememberSiteDecision(origin: String, kind: String, allowed: Boolean) {
         val entries = loadSiteDecisions()
-            .filterNot { it.host.equals(host, ignoreCase = true) && it.kind == kind }
+            .filterNot { it.origin.equals(origin, ignoreCase = true) && it.kind == kind }
             .toMutableList()
-        entries.add(0, SiteDecision(host, kind, allowed, System.currentTimeMillis()))
+        entries.add(0, SiteDecision(origin, kind, allowed, System.currentTimeMillis()))
         saveSiteDecisions(entries)
     }
 
@@ -7000,14 +7043,14 @@ class BrowserActivity : Activity() {
     }
 
     private fun handleSitePermissionRequest(tab: BrowserTab, request: PermissionRequest) {
-        val host = try { Uri.parse(request.origin?.toString().orEmpty()).host } catch (_: Throwable) { null }
-            ?: try { Uri.parse(tab.url).host } catch (_: Throwable) { null }
+        val origin = permissionOrigin(request.origin?.toString().orEmpty())
+            ?: permissionOrigin(tab.url)
         val kinds = request.resources.mapNotNull { permissionKind(it) }.distinct()
-        if (host.isNullOrBlank() || kinds.isEmpty()) {
+        if (origin == null || kinds.isEmpty()) {
             request.deny()
             return
         }
-        val remembered = kinds.map { siteDecision(host, it) }
+        val remembered = kinds.map { siteDecision(origin, it) }
         if (remembered.all { it == true }) {
             grantWebPermission(request, kinds)
             return
@@ -7018,14 +7061,14 @@ class BrowserActivity : Activity() {
         }
         val wanted = kinds.joinToString(" and ") { permissionLabel(it).lowercase(Locale.ROOT) }
         AlertDialog.Builder(this)
-            .setTitle("Allow $host?")
+            .setTitle("Allow $origin?")
             .setMessage("This site wants to use your $wanted.")
             .setPositiveButton("Allow") { _, _ ->
-                kinds.forEach { rememberSiteDecision(host, it, true) }
+                kinds.forEach { rememberSiteDecision(origin, it, true) }
                 grantWebPermission(request, kinds)
             }
             .setNegativeButton("Block") { _, _ ->
-                kinds.forEach { rememberSiteDecision(host, it, false) }
+                kinds.forEach { rememberSiteDecision(origin, it, false) }
                 request.deny()
             }
             .setOnCancelListener { request.deny() }
@@ -7033,6 +7076,13 @@ class BrowserActivity : Activity() {
     }
 
     private fun grantWebPermission(request: PermissionRequest, kinds: List<String>) {
+        val approvedResources = request.resources.filter { resource ->
+            permissionKind(resource)?.let { it in kinds } == true
+        }.toTypedArray()
+        if (approvedResources.isEmpty()) {
+            request.deny()
+            return
+        }
         val needed = kinds.mapNotNull { kind ->
             when (kind) {
                 "camera" -> android.Manifest.permission.CAMERA
@@ -7042,7 +7092,7 @@ class BrowserActivity : Activity() {
         }.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (needed.isEmpty()) {
             try {
-                request.grant(request.resources)
+                request.grant(approvedResources)
             } catch (_: Throwable) {
                 request.deny()
             }
@@ -7052,7 +7102,7 @@ class BrowserActivity : Activity() {
         pendingSitePermission = {
             if (needed.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
                 try {
-                    request.grant(request.resources)
+                    request.grant(approvedResources)
                 } catch (_: Throwable) {
                     request.deny()
                 }
@@ -7069,23 +7119,23 @@ class BrowserActivity : Activity() {
     }
 
     private fun handleGeolocationRequest(origin: String, callback: GeolocationPermissions.Callback) {
-        val host = try { Uri.parse(origin).host } catch (_: Throwable) { null }
-        if (host.isNullOrBlank()) {
+        val permissionScope = permissionOrigin(origin)
+        if (permissionScope == null) {
             callback.invoke(origin, false, false)
             return
         }
-        when (siteDecision(host, "location")) {
+        when (siteDecision(permissionScope, "location")) {
             true -> grantLocation(origin, callback)
             false -> callback.invoke(origin, false, false)
             null -> AlertDialog.Builder(this)
-                .setTitle("Allow $host?")
+                .setTitle("Allow $permissionScope?")
                 .setMessage("This site wants to know your location.")
                 .setPositiveButton("Allow") { _, _ ->
-                    rememberSiteDecision(host, "location", true)
+                    rememberSiteDecision(permissionScope, "location", true)
                     grantLocation(origin, callback)
                 }
                 .setNegativeButton("Block") { _, _ ->
-                    rememberSiteDecision(host, "location", false)
+                    rememberSiteDecision(permissionScope, "location", false)
                     callback.invoke(origin, false, false)
                 }
                 .setOnCancelListener { callback.invoke(origin, false, false) }
@@ -7148,7 +7198,7 @@ class BrowserActivity : Activity() {
             })
         } else {
             val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            decisions.groupBy { it.host }.forEach { (host, entries) ->
+            decisions.groupBy { it.origin }.forEach { (origin, entries) ->
                 val detail = entries.sortedBy { it.kind }.joinToString("  ·  ") {
                     permissionLabel(it.kind) + if (it.allowed) " allowed" else " blocked"
                 }
@@ -7159,10 +7209,10 @@ class BrowserActivity : Activity() {
                     isClickable = true
                     setOnClickListener {
                         AlertDialog.Builder(this@BrowserActivity)
-                            .setTitle(host)
+                            .setTitle(origin)
                             .setMessage(detail)
                             .setPositiveButton("Reset") { _, _ ->
-                                saveSiteDecisions(loadSiteDecisions().filterNot { it.host.equals(host, true) })
+                                saveSiteDecisions(loadSiteDecisions().filterNot { it.origin.equals(origin, true) })
                                 hideOverlay(overlay)
                                 showSitePermissionsPanel()
                             }
@@ -7171,7 +7221,7 @@ class BrowserActivity : Activity() {
                     }
                 }
                 card.addView(TextView(this).apply {
-                    text = host
+                    text = origin
                     textSize = 14f
                     setTextColor(fg)
                     setSingleLine(true)
@@ -7205,7 +7255,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun sitePermissionsDetail(): String {
-        val hosts = loadSiteDecisions().map { it.host }.distinct()
+        val hosts = loadSiteDecisions().map { it.origin }.distinct()
         return when { 
             hosts.isEmpty() -> "Camera, microphone, and location per site"
             hosts.size == 1 -> "1 site has a decision"
@@ -7273,11 +7323,11 @@ class BrowserActivity : Activity() {
         )
         if (stale.isNotEmpty()) {
             staleRow.setOnClickListener {
-                val hosts = stale.map { it.host }.distinct()
+                val hosts = stale.map { it.origin }.distinct()
                 saveSiteDecisions(
                     loadSiteDecisions().filterNot { decision ->
                         decision.allowed && stale.any {
-                            it.host.equals(decision.host, true) && it.kind == decision.kind
+                            it.origin.equals(decision.origin, true) && it.kind == decision.kind
                         }
                     }
                 )
