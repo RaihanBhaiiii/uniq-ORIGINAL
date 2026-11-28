@@ -262,7 +262,6 @@ class BrowserActivity : Activity() {
     private var toolbarControlsAnimator: ValueAnimator? = null
     private var suggestList: LinearLayout? = null
     private val suggestRows = mutableListOf<LinearLayout>()
-    private var suggestDivider: View? = null
     private var trendHeader: TextView? = null
     private var trendList: LinearLayout? = null
     private val trendRows = mutableListOf<LinearLayout>()
@@ -467,8 +466,10 @@ class BrowserActivity : Activity() {
 
         suggestPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bg)
-            elevation = dp(8).toFloat()
+            // Keep the popup content visually flat; the search surface behind it
+            // already supplies the background color.
+            setBackgroundColor(Color.TRANSPARENT)
+            elevation = 0f
             visibility = View.GONE
         }
         content.addView(suggestPanel, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
@@ -1776,13 +1777,11 @@ class BrowserActivity : Activity() {
         if (!::suggestPanel.isInitialized) return
         if (items.isEmpty()) {
             suggestList?.visibility = View.GONE
-            suggestDivider?.visibility = View.GONE
             updateSuggestPanelVisibility()
             return
         }
         val list = ensureSuggestList()
         list.visibility = View.VISIBLE
-        suggestDivider?.visibility = View.VISIBLE
         // Reuse the existing rows and only rewrite their text, so new suggestions
         // replace the old ones without rebuilding or re-fading the whole panel.
         while (suggestRows.size < items.size) {
@@ -1839,10 +1838,7 @@ class BrowserActivity : Activity() {
         suggestList?.let { return it }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         suggestPanel.addView(list, LinearLayout.LayoutParams(-1, -2))
-        val dividerView = View(this).apply { setBackgroundColor(divider) }
-        suggestPanel.addView(dividerView, LinearLayout.LayoutParams(-1, 1))
         suggestList = list
-        suggestDivider = dividerView
         return list
     }
 
@@ -2042,6 +2038,15 @@ class BrowserActivity : Activity() {
         applyTabChrome(tab)
         syncAddress(tab.url)
         applyHomeChrome(tab.url.isBlank())
+        if (tab.url.isBlank()) {
+            homeSearchPill?.apply {
+                animate().cancel()
+                alpha = 1f
+                scaleX = 1f
+                scaleY = 1f
+                visibility = View.VISIBLE
+            }
+        }
     }
 
     // The account avatar belongs to the home page only. Hiding it fully (width and alpha,
@@ -2177,14 +2182,33 @@ class BrowserActivity : Activity() {
     private fun looksLikeUrl(raw: String): Boolean {
         val value = raw.trim()
         if (value.startsWith("https://", true) || value.startsWith("http://", true)) return true
+        if (isLocalAddress(value)) return true
         return value.isNotEmpty() && !value.contains(' ') && value.contains('.') &&
             !value.startsWith(".")
+    }
+
+    private fun isLocalAddress(value: String): Boolean {
+        val candidate = value.substringAfter("://", value).substringBefore('/').substringBefore('?')
+        val host = Uri.parse("http://$candidate").host?.lowercase(Locale.ROOT) ?: return false
+        if (host == "localhost" || host.endsWith(".local") || host.endsWith(".lan") ||
+            host.endsWith(".home") || host.endsWith(".internal")
+        ) return true
+        val octets = host.split('.')
+        if (octets.size != 4 || octets.any { it.isEmpty() || it.any { ch -> !ch.isDigit() } }) return false
+        val ip = octets.mapNotNull { it.toIntOrNull() }
+        if (ip.size != 4 || ip.any { it !in 0..255 }) return false
+        return ip[0] == 10 || ip[0] == 127 ||
+            (ip[0] == 172 && ip[1] in 16..31) ||
+            (ip[0] == 192 && ip[1] == 168) ||
+            (ip[0] == 169 && ip[1] == 254)
     }
 
     private fun normalizeUrl(raw: String): String {
         val value = raw.trim()
         return if (value.startsWith("http://", true) || value.startsWith("https://", true)) {
             value
+        } else if (isLocalAddress(value)) {
+            "http://$value"
         } else {
             "https://$value"
         }
@@ -2751,8 +2775,9 @@ class BrowserActivity : Activity() {
             web?.reload()
             dismissSidebar(overlay, panel)
         }, actionSize)
-        actions.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        // No close button: tapping the dimmed page around the card dismisses it.
+        actions.addView(circleAction(R.drawable.ic_close, true) {
+            dismissSidebar(overlay, panel)
+        }, actionSize)
         panel.addView(actions, LinearLayout.LayoutParams(-1, -2))
 
         // Account lives in the menu too, above the rest of the list.
@@ -3088,8 +3113,8 @@ class BrowserActivity : Activity() {
         val origin = IntArray(2)
         anchor.getLocationOnScreen(button)
         overlay.getLocationOnScreen(origin)
-        val cornerX = button[0] + anchor.width / 2 - origin[0]
-        val cornerY = button[1] + anchor.height / 2 - origin[1]
+        val cornerX = button[0] + anchor.width - origin[0]
+        val cornerY = button[1] - origin[1]
         val params = panel.layoutParams as? FrameLayout.LayoutParams ?: return
         params.topMargin = cornerY
         params.rightMargin = (overlay.width - cornerX).coerceAtLeast(0)
