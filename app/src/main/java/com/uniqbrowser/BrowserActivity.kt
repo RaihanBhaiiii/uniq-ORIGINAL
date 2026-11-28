@@ -1954,7 +1954,7 @@ class BrowserActivity : Activity() {
         if (!::toolbarRow.isInitialized) return
         // Only reveal the controls that belong to the current screen, so the animation
         // never brings back a button the page hides.
-        val onHome = tabs.getOrNull(activeTab)?.url.isBlank() == true
+        val onHome = tabs.getOrNull(activeTab)?.url?.isBlank() == true
         val controls = listOfNotNull(
             homeButton,
             newTabButton?.takeIf { !onHome },
