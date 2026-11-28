@@ -60,6 +60,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -225,6 +226,7 @@ class BrowserActivity : Activity() {
     private var pullDistance = 0f
 
     private var pendingDownload: Array<String?>? = null
+    private var pendingFileChooser: ValueCallback<Array<Uri>>? = null
     private val customDownloadsLock = Any()
     private var downloadLocationView: TextView? = null
     private var shortcuts = mutableListOf<Shortcut>()
@@ -1149,6 +1151,34 @@ class BrowserActivity : Activity() {
                 }
             }
             webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    val callback = filePathCallback ?: return false
+                    pendingFileChooser?.onReceiveValue(null)
+                    pendingFileChooser = callback
+                    val intent = try {
+                        fileChooserParams?.createIntent()
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (intent == null) {
+                        pendingFileChooser = null
+                        callback.onReceiveValue(null)
+                        return false
+                    }
+                    return try {
+                        startActivityForResult(intent, REQ_FILE_CHOOSER)
+                        true
+                    } catch (_: Throwable) {
+                        pendingFileChooser = null
+                        callback.onReceiveValue(null)
+                        false
+                    }
+                }
+
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     if (tabs.getOrNull(activeTab) === tab) {
                         this@BrowserActivity.progress.progress = newProgress
@@ -1538,6 +1568,21 @@ class BrowserActivity : Activity() {
     @Deprecated("Deprecated in Android; retained for the platform document-tree picker result")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_FILE_CHOOSER) {
+            val callback = pendingFileChooser
+            pendingFileChooser = null
+            val results = if (resultCode == RESULT_OK) {
+                try {
+                    WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+                } catch (_: Throwable) {
+                    null
+                }
+            } else {
+                null
+            }
+            callback?.onReceiveValue(results)
+            return
+        }
         if (requestCode != REQ_DOWNLOAD_FOLDER || resultCode != RESULT_OK) return
         val selected = data?.data ?: return
         val accessFlags = data.flags and
@@ -5084,6 +5129,8 @@ class BrowserActivity : Activity() {
     }
 
     override fun onDestroy() {
+        pendingFileChooser?.onReceiveValue(null)
+        pendingFileChooser = null
         if (!standaloneMode) saveSession()
         sync?.stop()
         playbackActive = false
@@ -7348,5 +7395,6 @@ class BrowserActivity : Activity() {
         const val REQ_NOTIFY = 42
         const val REQ_SITE_PERMISSION = 43
         const val REQ_DOWNLOAD_FOLDER = 44
+        const val REQ_FILE_CHOOSER = 45
     }
 }
