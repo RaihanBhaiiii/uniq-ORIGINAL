@@ -29,6 +29,7 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.provider.DocumentsContract
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
@@ -222,6 +223,8 @@ class BrowserActivity : Activity() {
     private var pullDistance = 0f
 
     private var pendingDownload: Array<String?>? = null
+    private val customDownloadsLock = Any()
+    private var downloadLocationView: TextView? = null
     private var shortcuts = mutableListOf<Shortcut>()
     private val faviconCache = LruCache<String, Bitmap>(64)
     private var fullscreenHolder: FrameLayout? = null
@@ -1282,7 +1285,7 @@ class BrowserActivity : Activity() {
             confirmUserScriptInstall(url)
             return
         }
-        if (Build.VERSION.SDK_INT < 29 &&
+        if (downloadTreeUri() == null && Build.VERSION.SDK_INT < 29 &&
             checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
         ) {
             pendingDownload = arrayOf(url, userAgent, contentDisposition, mimeType, preferredName)
@@ -1299,6 +1302,11 @@ class BrowserActivity : Activity() {
         mimeType: String?,
         preferredName: String? = null
     ) {
+        val selectedFolder = downloadTreeUri()
+        if (selectedFolder != null) {
+            enqueueInSelectedFolder(selectedFolder, url, userAgent, contentDisposition, mimeType, preferredName)
+            return
+        }
         try {
             val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
             val preferred = preferredName?.trim()
@@ -1327,6 +1335,217 @@ class BrowserActivity : Activity() {
         } catch (_: Throwable) {
             Toast.makeText(this, "Could not start the download", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private fun downloadTreeUri(): Uri? = prefs.getString(KEY_DOWNLOAD_FOLDER_URI, null)
+        ?.takeIf { it.isNotBlank() }
+        ?.let { Uri.parse(it) }
+
+    private fun showDownloadLocationOptions() {
+        AlertDialog.Builder(this)
+            .setTitle("Download location")
+            .setItems(arrayOf("Default Downloads folder", "Choose a folder or SD card")) { _, which ->
+                if (which == 0) {
+                    val oldFolder = downloadTreeUri()
+                    prefs.edit().remove(KEY_DOWNLOAD_FOLDER_URI).apply()
+                    if (oldFolder != null) {
+                        try {
+                            contentResolver.releasePersistableUriPermission(
+                                oldFolder,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            )
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    downloadLocationView?.text = downloadLocationLabel()
+                    Toast.makeText(this, "Downloads will use the default folder", Toast.LENGTH_SHORT).show()
+                } else {
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                        addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                                Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                        )
+                    }
+                    try {
+                        startActivityForResult(intent, REQ_DOWNLOAD_FOLDER)
+                    } catch (_: Throwable) {
+                        Toast.makeText(this, "Folder selection is unavailable on this device", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun enqueueInSelectedFolder(
+        treeUri: Uri,
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+        preferredName: String?
+    ) {
+        val id = -System.nanoTime().coerceAtLeast(1L)
+        updateCustomDownload(DownloadInfo(id, preferredName ?: "Downloading file", DownloadManager.STATUS_RUNNING, 0, mimeType, null))
+        Toast.makeText(this, "Download started in selected folder", Toast.LENGTH_SHORT).show()
+        thread(name = "uniq-custom-download") {
+            var connection: HttpURLConnection? = null
+            var documentUri: Uri? = null
+            var displayName = preferredName ?: "Download"
+            try {
+                val activeConnection = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                    instanceFollowRedirects = true
+                    requestMethod = "GET"
+                    userAgent?.takeIf { it.isNotBlank() }?.let { setRequestProperty("User-Agent", it) }
+                    CookieManager.getInstance().getCookie(url)?.let { setRequestProperty("Cookie", it) }
+                }
+                connection = activeConnection
+                val response = activeConnection.responseCode
+                if (response !in 200..299) error("Server returned HTTP $response")
+                val resolvedMime = mimeType?.takeIf { it.isNotBlank() }
+                    ?: activeConnection.contentType?.substringBefore(';')?.takeIf { it.isNotBlank() }
+                    ?: "application/octet-stream"
+                val guessed = URLUtil.guessFileName(
+                    url,
+                    contentDisposition ?: activeConnection.getHeaderField("Content-Disposition"),
+                    resolvedMime
+                )
+                val preferred = preferredName?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                val name = when {
+                    preferred == null -> guessed
+                    preferred.contains('.') -> preferred
+                    else -> "$preferred.${guessed.substringAfterLast('.', "bin")}"
+                }
+                displayName = name
+                val parent = DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri,
+                    DocumentsContract.getTreeDocumentId(treeUri)
+                )
+                val createdUri = DocumentsContract.createDocument(contentResolver, parent, resolvedMime, name)
+                    ?: error("Could not create a file in the selected folder")
+                documentUri = createdUri
+                updateCustomDownload(DownloadInfo(id, name, DownloadManager.STATUS_RUNNING, 0, resolvedMime, createdUri))
+
+                val total = activeConnection.contentLengthLong
+                var lastProgress = -1
+                contentResolver.openOutputStream(createdUri, "w")?.use { output ->
+                    activeConnection.inputStream.use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        var copied = 0L
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            output.write(buffer, 0, count)
+                            copied += count
+                            if (total > 0L) {
+                                val progress = ((copied * 100L) / total).toInt().coerceIn(0, 100)
+                                if (progress >= lastProgress + 5) {
+                                    lastProgress = progress
+                                    updateCustomDownload(DownloadInfo(id, name, DownloadManager.STATUS_RUNNING, progress, resolvedMime, createdUri))
+                                }
+                            }
+                        }
+                        output.flush()
+                    }
+                } ?: error("Could not write to the selected folder")
+                updateCustomDownload(DownloadInfo(id, name, DownloadManager.STATUS_SUCCESSFUL, 100, resolvedMime, createdUri))
+            } catch (_: Throwable) {
+                documentUri?.let { try { DocumentsContract.deleteDocument(contentResolver, it) } catch (_: Throwable) {} }
+                updateCustomDownload(DownloadInfo(id, displayName, DownloadManager.STATUS_FAILED, 0, mimeType, null))
+                runOnUiThread {
+                    Toast.makeText(this, "Could not save in the selected folder", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                connection?.disconnect()
+            }
+        }
+    }
+
+    private fun loadCustomDownloads(): List<DownloadInfo> = synchronized(customDownloadsLock) {
+        val result = mutableListOf<DownloadInfo>()
+        try {
+            val array = JSONArray(prefs.getString(KEY_CUSTOM_DOWNLOADS, "[]"))
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                result.add(
+                    DownloadInfo(
+                        id = item.optLong("id"),
+                        title = item.optString("title", "File"),
+                        status = item.optInt("status", DownloadManager.STATUS_FAILED),
+                        progress = item.optInt("progress", 0),
+                        mimeType = item.optString("mime").takeIf { it.isNotBlank() },
+                        localUri = item.optString("uri").takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                    )
+                )
+            }
+        } catch (_: Throwable) {
+        }
+        result
+    }
+
+    private fun updateCustomDownload(entry: DownloadInfo) = synchronized(customDownloadsLock) {
+        val entries = loadCustomDownloads().filterNot { it.id == entry.id }.toMutableList()
+        entries.add(0, entry)
+        val array = JSONArray()
+        entries.take(50).forEach { item ->
+            array.put(JSONObject().apply {
+                put("id", item.id)
+                put("title", item.title)
+                put("status", item.status)
+                put("progress", item.progress)
+                put("mime", item.mimeType ?: "")
+                put("uri", item.localUri?.toString() ?: "")
+            })
+        }
+        prefs.edit().putString(KEY_CUSTOM_DOWNLOADS, array.toString()).apply()
+    }
+
+    private fun forgetCustomDownload(id: Long) = synchronized(customDownloadsLock) {
+        val array = JSONArray()
+        loadCustomDownloads().filterNot { it.id == id }.forEach { item ->
+            array.put(JSONObject().apply {
+                put("id", item.id)
+                put("title", item.title)
+                put("status", item.status)
+                put("progress", item.progress)
+                put("mime", item.mimeType ?: "")
+                put("uri", item.localUri?.toString() ?: "")
+            })
+        }
+        prefs.edit().putString(KEY_CUSTOM_DOWNLOADS, array.toString()).apply()
+    }
+
+    @Deprecated("Deprecated in Android; retained for the platform document-tree picker result")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_DOWNLOAD_FOLDER || resultCode != RESULT_OK) return
+        val selected = data?.data ?: return
+        val accessFlags = data.flags and
+            (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        try {
+            contentResolver.takePersistableUriPermission(selected, accessFlags)
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Could not keep access to that folder", Toast.LENGTH_LONG).show()
+            return
+        }
+        val previous = downloadTreeUri()
+        prefs.edit().putString(KEY_DOWNLOAD_FOLDER_URI, selected.toString()).apply()
+        if (previous != null && previous != selected) {
+            try {
+                contentResolver.releasePersistableUriPermission(
+                    previous,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            } catch (_: Throwable) {
+            }
+        }
+        downloadLocationView?.text = downloadLocationLabel()
+        Toast.makeText(this, "Download folder updated", Toast.LENGTH_SHORT).show()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -3394,11 +3613,42 @@ class BrowserActivity : Activity() {
         }, LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
         panel.addView(header, LinearLayout.LayoutParams(-1, -2))
-        panel.addView(TextView(this).apply {
-            text = "Files are saved to your Downloads folder"
+        val locationRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(8), dp(8))
+            background = rounded(surface, dp(14))
+        }
+        val locationLabels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        locationLabels.addView(TextView(this).apply {
+            text = "Download location"
+            textSize = 13f
+            setTextColor(fg)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        val locationValue = TextView(this).apply {
+            text = downloadLocationLabel()
             textSize = 12f
             setTextColor(muted)
-            setPadding(0, dp(2), 0, dp(10))
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+        }
+        downloadLocationView = locationValue
+        locationLabels.addView(locationValue, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+        locationRow.addView(locationLabels, LinearLayout.LayoutParams(0, -2, 1f))
+        locationRow.addView(TextView(this).apply {
+            text = "Change"
+            textSize = 13f
+            setTextColor(accent)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            isClickable = true
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setOnClickListener { showDownloadLocationOptions() }
+        })
+        panel.addView(locationRow, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(6)
+            bottomMargin = dp(10)
         })
 
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -3420,6 +3670,18 @@ class BrowserActivity : Activity() {
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
         animatePanelIn(panel)
         showOverlay(overlay)
+    }
+
+    private fun downloadLocationLabel(): String {
+        val uri = downloadTreeUri() ?: return "Downloads"
+        return try {
+            val documentId = DocumentsContract.getTreeDocumentId(uri)
+            val path = documentId.substringAfter(':', documentId).ifBlank { "Selected folder" }
+            if (documentId.substringBefore(':').equals("primary", ignoreCase = true)) path
+            else "SD card / $path"
+        } catch (_: Throwable) {
+            "Selected folder"
+        }
     }
 
     private fun populateDownloads(overlay: View, list: LinearLayout) {
@@ -3500,11 +3762,16 @@ class BrowserActivity : Activity() {
             .setTitle("Delete download?")
             .setMessage("${entry.title}\n\nThe downloaded file is removed from your device.")
             .setPositiveButton("Delete") { _, _ ->
-                try {
-                    (getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager)?.remove(entry.id)
-                } catch (_: Throwable) {
+                if (entry.id < 0L) {
+                    entry.localUri?.let { try { DocumentsContract.deleteDocument(contentResolver, it) } catch (_: Throwable) {} }
+                    forgetCustomDownload(entry.id)
+                } else {
+                    try {
+                        (getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager)?.remove(entry.id)
+                    } catch (_: Throwable) {
+                    }
+                    forgetDownload(entry.id)
                 }
-                forgetDownload(entry.id)
                 Toast.makeText(this, "Download removed", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancel", null)
@@ -3521,6 +3788,13 @@ class BrowserActivity : Activity() {
             return
         }
         val mime = resolveDownloadMime(entry)
+        if (entry.id < 0L) {
+            val uri = entry.localUri
+            if (uri == null || (!launchFileView(uri, mime) && !launchFileView(uri, "*/*"))) {
+                Toast.makeText(this, "No installed app can open this file", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         val candidates = mutableListOf<Uri>()
         try {
             (getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager)
@@ -3985,15 +4259,16 @@ class BrowserActivity : Activity() {
     }
 
     private fun loadDownloads(): List<DownloadInfo> {
+        val entries = loadCustomDownloads().toMutableList()
         val ids = loadDownloadIds()
-        if (ids.isEmpty()) return emptyList()
-        val manager = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return emptyList()
+        if (ids.isEmpty()) return entries
+        val manager = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return entries
         val cursor: Cursor = try {
             manager.query(DownloadManager.Query().setFilterById(*ids.toLongArray()))
         } catch (_: Throwable) {
-            return emptyList()
+            return entries
         }
-        val entries = mutableListOf<DownloadInfo>()
+        val systemEntries = mutableListOf<DownloadInfo>()
         try {
             while (cursor.moveToNext()) {
                 try {
@@ -4007,7 +4282,7 @@ class BrowserActivity : Activity() {
                     val localUri = if (status == DownloadManager.STATUS_SUCCESSFUL) {
                         manager.getUriForDownloadedFile(id)
                     } else null
-                    entries.add(
+                    systemEntries.add(
                         DownloadInfo(
                             id = id,
                             title = title?.takeIf { it.isNotBlank() } ?: "File",
@@ -4023,7 +4298,7 @@ class BrowserActivity : Activity() {
         } finally {
             cursor.close()
         }
-        return entries.sortedByDescending { it.id }
+        return entries + systemEntries.sortedByDescending { it.id }
     }
 
     private fun downloadStatusText(entry: DownloadInfo): String = when (entry.status) {
@@ -7022,6 +7297,8 @@ class BrowserActivity : Activity() {
         const val KEY_DESKTOP = "desktop_site"
         const val KEY_SHORTCUTS = "shortcuts"
         const val KEY_DOWNLOADS = "download_ids"
+        const val KEY_CUSTOM_DOWNLOADS = "custom_downloads"
+        const val KEY_DOWNLOAD_FOLDER_URI = "download_folder_uri"
         const val KEY_USERSCRIPTS = "userscripts"
         const val KEY_RECENT_SEARCHES = "recent_searches"
         const val KEY_BOOKMARKS = "bookmarks"
@@ -7042,5 +7319,6 @@ class BrowserActivity : Activity() {
         const val REQ_DOWNLOAD = 41
         const val REQ_NOTIFY = 42
         const val REQ_SITE_PERMISSION = 43
+        const val REQ_DOWNLOAD_FOLDER = 44
     }
 }

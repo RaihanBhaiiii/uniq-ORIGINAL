@@ -10,7 +10,7 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Pull down at the top of a page to reload, with a floating refresh spinner; release past the threshold and the page reloads.
 - Home screen shows the Uniq mark and name plus shortcuts; the tab switcher lists open and incognito tabs.
 - Settings sidebar with an ad-blocking switch, a default search-engine picker (Google, DuckDuckGo, Bing, Brave Search, Startpage), a dark-mode choice (system, light, dark), incognito tabs that never reach history or the restored session, a history list with per-entry reopening and clearing, a downloads shortcut, and clear-browsing-data. Search engine and theme are remembered across launches. Blocked-request totals are not shown in the UI.
-- Downloads are handed to the Android DownloadManager and saved to the public Downloads folder, with a notification when finished.
+- Downloads use Android DownloadManager for the default public Downloads folder, or can be saved to a user-selected device or SD-card folder from the Downloads section. Custom-folder downloads appear in Uniq's download list and can be opened or removed there.
 - Bookmarks and a reading list kept on the device: save the open page from Settings, reopen or remove saved pages, with no account needed.
 - Chrome-style tab organization: a search field in the tab switcher, named tab groups (long-press a tab to assign one), inactive tabs marked after a day with one-tap cleanup, and a split view that shows the active tab above your most recently used other tab.
 - Long-press a link or image for a menu: open it in a new or incognito tab, copy the link address, copy the link text, download the image, or copy the image address. Long-press the address bar to copy the current address.
