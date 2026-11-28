@@ -4638,8 +4638,19 @@ class BrowserActivity : Activity() {
         if (::address.isInitialized) address.clearFocus()
         val page = buildAccountPage()
         accountPageView = page
+        // The account page is a full screen of its own: it draws its own header, so the
+        // browser toolbar must not sit above it.
+        toolbarAnimator?.cancel()
+        toolbarAnimating = false
+        toolbarHidden = false
+        hideAccum = 0
+        topBar.translationY = 0f
+        topBar.visibility = View.GONE
+        window.statusBarColor = bg
+        if (::root.isInitialized) root.setBackgroundColor(bg)
+        if (::contentArea.isInitialized) contentArea.setBackgroundColor(bg)
         pageArea.removeAllViews()
-        pageArea.setPadding(0, if (toolbarHidden) 0 else topBarHeight, 0, 0)
+        pageArea.setPadding(0, 0, 0, 0)
         pageArea.addView(page, FrameLayout.LayoutParams(-1, -1))
     }
 
@@ -4650,6 +4661,10 @@ class BrowserActivity : Activity() {
     private fun closeAccountPage() {
         if (accountPageView == null) return
         accountPageView = null
+        topBar.visibility = if (standaloneMode) View.GONE else View.VISIBLE
+        topBar.translationY = 0f
+        toolbarHidden = false
+        hideAccum = 0
         renderActiveTab()
     }
 
