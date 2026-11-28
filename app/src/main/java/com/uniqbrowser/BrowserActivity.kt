@@ -230,7 +230,6 @@ class BrowserActivity : Activity() {
     private var playbackActive = false
 
     private var userScripts = mutableListOf<UserScript>()
-    private var splitView = false
     private var pendingSitePermission: (() -> Unit)? = null
     private var loginPromptVisible = false
     private var sync: BrowserSyncManager? = null
@@ -582,27 +581,6 @@ class BrowserActivity : Activity() {
             web.loadUrl(tab.url)
             progress.visibility = View.VISIBLE
             progress.progress = 0
-        }
-        // Split view stacks the active tab over the other most recently used tab.
-        val partner = splitPartner()
-        if (web != null && tab.url.isNotBlank() && partner != null) {
-            val partnerWeb = partner.webView ?: if (partner.url.isNotBlank() && blockerReady) {
-                createWebView(partner).also { created ->
-                    installPageRules(partner, partner.url)
-                    created.loadUrl(partner.url)
-                }
-            } else null
-            if (partnerWeb != null && partnerWeb !== web && partner.url.isNotBlank()) {
-                detach(web)
-                detach(partnerWeb)
-                pageArea.addView(
-                    buildSplitColumn(web, partnerWeb, tab, partner),
-                    FrameLayout.LayoutParams(-1, -1)
-                )
-                syncAddress(tab.url)
-                updateTabsButton()
-                return
-            }
         }
         if (web == null || tab.url.isBlank()) {
             if (!standaloneMode) {
@@ -978,7 +956,7 @@ class BrowserActivity : Activity() {
         // The new-tab (+) button belongs to open pages and the account avatar belongs to
         // the home page. Neither follows the reader onto the other screen.
         newTabButton?.visibility = if (home) View.GONE else View.VISIBLE
-        avatarButton?.visibility = if (home) View.VISIBLE else View.GONE
+        setAvatarVisible(home)
         homeSpacer?.visibility = if (home) View.VISIBLE else View.GONE
         // The new-tab canvas runs edge to edge, status bar and toolbar included.
         val chrome = if (home) ntpBg else bg
@@ -1948,6 +1926,39 @@ class BrowserActivity : Activity() {
         applyHomeChrome(tab.url.isBlank())
     }
 
+    // The account avatar belongs to the home page only. Hiding it fully (width and alpha,
+    // not just GONE) keeps a running toolbar animation or a search-bar round trip from
+    // leaving it behind once the reader is on a page.
+    private fun setAvatarVisible(visible: Boolean) {
+        val avatar = avatarButton ?: return
+        val params = avatar.layoutParams as? LinearLayout.LayoutParams
+        if (visible) {
+            params?.let {
+                it.width = dp(40)
+                avatar.layoutParams = it
+            }
+            avatar.alpha = 1f
+            avatar.visibility = View.VISIBLE
+            avatar.isClickable = true
+        } else {
+            toolbarControlsAnimator?.cancel()
+            hideAvatarNow()
+        }
+    }
+
+    // Collapses the avatar without touching the running animator, so it is safe to call
+    // from that animator's own end listener.
+    private fun hideAvatarNow() {
+        val avatar = avatarButton ?: return
+        (avatar.layoutParams as? LinearLayout.LayoutParams)?.let {
+            it.width = 0
+            avatar.layoutParams = it
+        }
+        avatar.alpha = 0f
+        avatar.visibility = View.GONE
+        avatar.isClickable = false
+    }
+
     // One animator drives every control so the bar expands/collapses in a single pass.
     // No layout transitions here: they re-animate the whole row on each visibility change.
     private fun setToolbarControlsVisible(visible: Boolean) {
@@ -2012,6 +2023,8 @@ class BrowserActivity : Activity() {
                         view.visibility = if (visible) View.VISIBLE else View.GONE
                         view.isClickable = visible
                     }
+                    // The avatar follows the current screen, never the animation.
+                    if (!onHome) hideAvatarNow()
                 }
             })
             start()
@@ -2621,8 +2634,7 @@ class BrowserActivity : Activity() {
             dismissSidebar(overlay, panel)
         }, actionSize)
         actions.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        actions.addView(glyphButton("\u2715") { dismissSidebar(overlay, panel) },
-            LinearLayout.LayoutParams(dp(34), dp(34)))
+        // No close button: tapping the dimmed page around the card dismisses it.
         panel.addView(actions, LinearLayout.LayoutParams(-1, -2))
 
         // Account lives in the menu too, above the rest of the list.
@@ -2883,31 +2895,6 @@ class BrowserActivity : Activity() {
             )
         })
 
-        val splitRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(10), dp(6), dp(10))
-            background = rounded(surface, dp(14))
-        }
-        val splitLabels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        splitLabels.addView(TextView(this).apply {
-            text = "Split view"
-            textSize = 15f
-            setTextColor(fg)
-        })
-        splitLabels.addView(TextView(this).apply {
-            text = "Show the active tab and your latest other tab together"
-            textSize = 12f
-            setTextColor(muted)
-            setPadding(0, dp(3), 0, 0)
-        })
-        splitRow.addView(splitLabels, LinearLayout.LayoutParams(0, -2, 1f))
-        splitRow.addView(Switch(this).apply {
-            isChecked = splitView
-            setOnCheckedChangeListener { _, checked -> setSplitView(checked) }
-        })
-        body.addView(splitRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-
         body.addView(sectionLabel("EXTENSIONS"))
         body.addView(settingsRow(
             "Userscripts",
@@ -2954,20 +2941,43 @@ class BrowserActivity : Activity() {
                 bottomMargin = dp(20)
             }
         )
-        // The card unfolds out of the menu button in the top-right corner.
+        // The card must unfold out of the menu button itself, not from a fixed offset
+        // below the toolbar, so its top-right corner is parked on that button.
         panel.pivotX = panelWidth.toFloat()
         panel.pivotY = 0f
-        panel.scaleX = 0.84f
-        panel.scaleY = 0.84f
+        panel.scaleX = 0.2f
+        panel.scaleY = 0.2f
         panel.alpha = 0f
         showOverlay(overlay)
-        panel.animate()
-            .scaleX(1f)
-            .scaleY(1f)
-            .alpha(1f)
-            .setDuration(260)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
+        overlay.post {
+            anchorSidebarToMenu(overlay, panel)
+            panel.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .alpha(1f)
+                .setDuration(240)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        }
+    }
+
+    // Lines the card's top-right corner up with the toolbar menu button, so the card grows
+    // exactly out of that button and its close corner sits where the button is.
+    private fun anchorSidebarToMenu(overlay: View, panel: View) {
+        val anchor = moreButton ?: return
+        if (!anchor.isShown || overlay.width == 0 || panel.width == 0) return
+        val button = IntArray(2)
+        val origin = IntArray(2)
+        anchor.getLocationOnScreen(button)
+        overlay.getLocationOnScreen(origin)
+        val cornerX = button[0] + anchor.width / 2 - origin[0]
+        val cornerY = button[1] + anchor.height / 2 - origin[1]
+        val params = panel.layoutParams as? FrameLayout.LayoutParams ?: return
+        params.topMargin = cornerY
+        params.rightMargin = (overlay.width - cornerX).coerceAtLeast(0)
+        panel.layoutParams = params
+        panel.pivotX = panel.width.toFloat()
+        panel.pivotY = 0f
     }
 
     private fun themeName(mode: Int): String = when (mode) {
@@ -2978,8 +2988,8 @@ class BrowserActivity : Activity() {
 
     private fun dismissSidebar(overlay: View, panel: View) {
         panel.animate()
-            .scaleX(0.9f)
-            .scaleY(0.9f)
+            .scaleX(0.2f)
+            .scaleY(0.2f)
             .alpha(0f)
             .setDuration(150)
             .setInterpolator(DecelerateInterpolator())
@@ -5998,77 +6008,8 @@ class BrowserActivity : Activity() {
             .show()
     }
 
-    // ---------------------------------------------------------------- split view
-
     private fun detach(view: View) {
         (view.parent as? android.view.ViewGroup)?.removeView(view)
-    }
-
-    private fun splitPartner(): BrowserTab? {
-        if (!splitView) return null
-        return tabs.withIndex()
-            .filter { it.index != activeTab && it.value.url.isNotBlank() }
-            .maxByOrNull { it.value.lastActive }
-            ?.value
-    }
-
-    private fun setSplitView(enabled: Boolean) {
-        val hasPartner = tabs.withIndex().any { it.index != activeTab && it.value.url.isNotBlank() }
-        if (enabled && !hasPartner) {
-            splitView = false
-            Toast.makeText(this, "Open a second tab to use split view", Toast.LENGTH_SHORT).show()
-            renderActiveTab()
-            return
-        }
-        splitView = enabled
-        renderActiveTab()
-    }
-
-    private fun buildSplitColumn(
-        top: WebView,
-        bottom: WebView,
-        topTab: BrowserTab,
-        bottomTab: BrowserTab
-    ): View {
-        val column = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bg)
-        }
-        column.addView(buildSplitBar(topTab, bottomTab), LinearLayout.LayoutParams(-1, dp(28)))
-        column.addView(top, LinearLayout.LayoutParams(-1, 0, 1f))
-        column.addView(
-            View(this).apply { setBackgroundColor(divider) },
-            LinearLayout.LayoutParams(-1, dp(2))
-        )
-        column.addView(bottom, LinearLayout.LayoutParams(-1, 0, 1f))
-        return column
-    }
-
-    private fun buildSplitBar(topTab: BrowserTab, bottomTab: BrowserTab): View {
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(surface)
-            setPadding(dp(12), 0, dp(2), 0)
-        }
-        bar.addView(TextView(this).apply {
-            text = "Split  " + topTab.title.ifBlank { displayUrl(topTab.url) } + " / " +
-                bottomTab.title.ifBlank { displayUrl(bottomTab.url) }
-            textSize = 11f
-            setTextColor(muted)
-            setSingleLine(true)
-            ellipsize = TextUtils.TruncateAt.END
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        bar.addView(TextView(this).apply {
-            text = "Close"
-            textSize = 12f
-            setTextColor(accent)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            isClickable = true
-            setOnClickListener { setSplitView(false) }
-        })
-        return bar
     }
 
     // ------------------------------------------------------------ saved pages
