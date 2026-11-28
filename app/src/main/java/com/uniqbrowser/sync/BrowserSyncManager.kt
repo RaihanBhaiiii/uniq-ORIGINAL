@@ -53,6 +53,14 @@ class BrowserSyncManager(
     @Volatile
     private var deviceFlowCancelled = false
 
+    // Every sign-in attempt gets a generation number; a newer attempt (or a cancel)
+    // makes older polling threads stop touching the account.
+    @Volatile
+    private var flowGeneration = 0
+
+    @Volatile
+    private var pollingActive = false
+
     private var vaultPassphrase: String? = null
     private val main = Handler(Looper.getMainLooper())
     private var periodic: Runnable? = null
@@ -111,6 +119,7 @@ class BrowserSyncManager(
         if (started) return
         started = true
         schedulePeriodic()
+        resumePendingSignIn()
         pullNow()
     }
 
@@ -205,7 +214,8 @@ class BrowserSyncManager(
         onError: (String) -> Unit,
         onDone: () -> Unit
     ) {
-        cancelDeviceFlow()
+        flowGeneration += 1
+        val generation = flowGeneration
         deviceFlowCancelled = false
         thread(name = "uniq-device-flow") {
             val code = try {
@@ -215,58 +225,131 @@ class BrowserSyncManager(
                 main.post { onError(message) }
                 return@thread
             }
+            savePendingFlow(code)
             main.post { onCode(code) }
+            pollForToken(code, generation, onError, onDone)
+        }
+    }
+
+    // Signing in has to survive the user leaving Uniq to approve the code on GitHub (or
+    // Android reclaiming the process): the pending device code is remembered and polling
+    // picks it up again on the next start.
+    fun resumePendingSignIn() {
+        if (isSignedIn()) {
+            clearPendingFlow()
+            return
+        }
+        if (pollingActive) return
+        val code = loadPendingFlow() ?: return
+        flowGeneration += 1
+        val generation = flowGeneration
+        deviceFlowCancelled = false
+        thread(name = "uniq-device-flow-resume") {
+            pollForToken(code, generation, {}, {})
+        }
+    }
+
+    private fun pollForToken(
+        code: DeviceCode,
+        generation: Int,
+        onError: (String) -> Unit,
+        onDone: () -> Unit
+    ) {
+        pollingActive = true
+        try {
             var interval = code.interval.coerceAtLeast(5).toLong()
             val startedAt = System.currentTimeMillis()
-            while (!deviceFlowCancelled &&
+            while (generation == flowGeneration && !deviceFlowCancelled &&
                 System.currentTimeMillis() - startedAt < code.expiresIn * 1000L
             ) {
                 try {
                     Thread.sleep(interval * 1000L)
                 } catch (_: InterruptedException) {
-                    return@thread
+                    return
                 }
-                if (deviceFlowCancelled) return@thread
+                if (generation != flowGeneration || deviceFlowCancelled) return
                 val result = try {
                     GitHubClient.pollDeviceToken(code.deviceCode)
                 } catch (t: Throwable) {
                     val message = describe(t)
                     main.post { onError(message) }
-                    return@thread
+                    return
                 }
                 val granted = result.token
                 if (!granted.isNullOrBlank()) {
+                    clearPendingFlow()
                     val failure = finishSignIn(granted)
                     main.post { if (failure == null) onDone() else onError(failure) }
-                    return@thread
+                    return
                 }
                 when (result.error) {
                     "authorization_pending" -> Unit
                     "slow_down" -> interval += 5
                     "expired_token" -> {
+                        clearPendingFlow()
                         main.post { onError("That code expired. Start again for a new one.") }
-                        return@thread
+                        return
                     }
                     "access_denied" -> {
+                        clearPendingFlow()
                         main.post { onError("Sign-in was cancelled on GitHub.") }
-                        return@thread
+                        return
                     }
                     else -> {
                         main.post {
                             onError("GitHub said: " + (result.error ?: "unknown error"))
                         }
-                        return@thread
+                        return
                     }
                 }
             }
-            if (!deviceFlowCancelled) {
+            if (generation == flowGeneration && !deviceFlowCancelled) {
+                clearPendingFlow()
                 main.post { onError("That code expired. Start again for a new one.") }
             }
+        } finally {
+            if (generation == flowGeneration) pollingActive = false
         }
     }
 
     fun cancelDeviceFlow() {
         deviceFlowCancelled = true
+        clearPendingFlow()
+    }
+
+    private fun savePendingFlow(code: DeviceCode) {
+        val payload = JSONObject()
+            .put("device_code", code.deviceCode)
+            .put("interval", code.interval)
+            .put("expires_at", System.currentTimeMillis() + code.expiresIn * 1000L)
+        prefs.edit().putString(KEY_PENDING_FLOW, payload.toString()).apply()
+    }
+
+    private fun loadPendingFlow(): DeviceCode? {
+        val raw = prefs.getString(KEY_PENDING_FLOW, null) ?: return null
+        return try {
+            val json = JSONObject(raw)
+            val device = json.optString("device_code")
+            if (device.isBlank()) return null
+            val expiresAt = json.optLong("expires_at")
+            if (expiresAt in 1..System.currentTimeMillis()) {
+                clearPendingFlow()
+                return null
+            }
+            DeviceCode(
+                deviceCode = device,
+                userCode = "",
+                verificationUri = "https://github.com/login/device",
+                expiresIn = 900,
+                interval = json.optInt("interval", 5)
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun clearPendingFlow() {
+        prefs.edit().remove(KEY_PENDING_FLOW).apply()
     }
 
     fun signOut() {
@@ -297,16 +380,13 @@ class BrowserSyncManager(
     private fun finishSignIn(token: String): String? {
         return try {
             val user = GitHubClient.getUser(token)
+            // Keep the account even if a later step fails: signing in succeeded the moment
+            // GitHub handed over a token.
             prefs.edit()
-                .putString(KEY_TOKEN, SecureStore.seal(token))
+                .putString(KEY_TOKEN, storeToken(token))
                 .putString(KEY_LOGIN, user.login)
                 .putString(KEY_NAME, user.name)
                 .putString(KEY_AVATAR, user.avatarUrl)
-                .apply()
-            val gist = ensureGist(token) ?: return "Signed in, but the sync gist could not be created."
-            prefs.edit()
-                .putString(KEY_GIST, gist.id)
-                .putString(KEY_GIST_URL, gist.htmlUrl)
                 .apply()
             val active = ProfileStore.active(context)
             if (active != null) {
@@ -321,15 +401,25 @@ class BrowserSyncManager(
                     )
                 )
             }
-            try {
-                val payload = GitHubClient.getGist(token, gist.id)
-                if (payload.content.isNotBlank()) mergeRemote(JSONObject(payload.content))
-            } catch (_: Throwable) {
-            }
             errorText = ""
             main.post {
                 listener.onAccountChanged()
                 listener.onSyncStateChanged()
+            }
+            val gist = ensureGist(token)
+            if (gist == null) {
+                errorText = "Signed in, but the sync gist could not be created."
+                publish()
+                return errorText
+            }
+            prefs.edit()
+                .putString(KEY_GIST, gist.id)
+                .putString(KEY_GIST_URL, gist.htmlUrl)
+                .apply()
+            try {
+                val payload = GitHubClient.getGist(token, gist.id)
+                if (payload.content.isNotBlank()) mergeRemote(JSONObject(payload.content))
+            } catch (_: Throwable) {
             }
             pushInternal(force = true)
             null
@@ -338,10 +428,34 @@ class BrowserSyncManager(
         }
     }
 
+    // The Keystore is the normal path. A device with a broken Keystore would silently
+    // store an empty token and look signed out forever, so fall back to app-private
+    // prefs (still inside the app sandbox) and decode it in token().
+    private fun storeToken(token: String): String {
+        val sealed = SecureStore.seal(token)
+        if (sealed.isNotBlank()) return sealed
+        return PLAIN_PREFIX + android.util.Base64.encodeToString(
+            token.toByteArray(Charsets.UTF_8),
+            android.util.Base64.NO_WRAP
+        )
+    }
+
     // ---------------------------------------------------------------- gist io
 
-    private fun token(): String =
-        SecureStore.open(prefs.getString(KEY_TOKEN, "").orEmpty()).orEmpty()
+    private fun token(): String {
+        val raw = prefs.getString(KEY_TOKEN, "").orEmpty()
+        if (raw.startsWith(PLAIN_PREFIX)) {
+            return try {
+                String(
+                    android.util.Base64.decode(raw.substring(PLAIN_PREFIX.length), android.util.Base64.NO_WRAP),
+                    Charsets.UTF_8
+                )
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+        return SecureStore.open(raw).orEmpty()
+    }
 
     private fun ensureGist(token: String): GistRef? {
         val stored = prefs.getString(KEY_GIST, "").orEmpty()
@@ -1007,6 +1121,8 @@ class BrowserSyncManager(
         private const val PUSH_DELAY_MS = 3_000L
         private const val HISTORY_LIMIT = 1_000
 
+        private const val PLAIN_PREFIX = "plain:"
+        private const val KEY_PENDING_FLOW = "sync_pending_flow"
         private const val KEY_TOKEN = "sync_token"
         private const val KEY_LOGIN = "sync_login"
         private const val KEY_NAME = "sync_name"

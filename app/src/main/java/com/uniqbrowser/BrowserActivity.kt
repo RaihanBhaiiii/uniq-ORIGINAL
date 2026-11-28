@@ -234,6 +234,7 @@ class BrowserActivity : Activity() {
     private var loginPromptVisible = false
     private var sync: BrowserSyncManager? = null
     private var avatarButton: FrameLayout? = null
+    private var accountPageView: View? = null
     private var avatarBitmap: Bitmap? = null
     private var syncStatusView: TextView? = null
 
@@ -435,8 +436,8 @@ class BrowserActivity : Activity() {
         val avatar = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
-            contentDescription = "Profile and sync"
-            setOnClickListener { showProfilePopover() }
+            contentDescription = "Account"
+            setOnClickListener { openAccountPage() }
         }
         avatarButton = avatar
         toolbar.addView(avatar, LinearLayout.LayoutParams(dp(40), dp(44)))
@@ -562,6 +563,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun renderActiveTab() {
+        accountPageView = null
         if (tabs.isEmpty()) {
             tabs.add(BrowserTab())
             activeTab = 0
@@ -2080,6 +2082,7 @@ class BrowserActivity : Activity() {
 
     private fun navigate(url: String) {
         hideSuggestions()
+        accountPageView = null
         if (!blockerReady) {
             pendingUrl = url
             return
@@ -4450,6 +4453,10 @@ class BrowserActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        if (accountPageView != null) {
+            closeAccountPage()
+            return
+        }
         if (fullscreenHolder != null) {
             exitFullscreen()
             return
@@ -4538,6 +4545,7 @@ class BrowserActivity : Activity() {
                     avatarBitmap = null
                     renderAvatar()
                     sync?.avatarUrl()?.takeIf { it.isNotBlank() }?.let { loadAvatar(it) }
+                    refreshAccountPage()
                 }
             }
         }
@@ -4622,6 +4630,307 @@ class BrowserActivity : Activity() {
             }, FrameLayout.LayoutParams(-1, -1))
         }
         return frame
+    }
+
+    private fun openAccountPage() {
+        hideSuggestions()
+        hideKeyboard()
+        if (::address.isInitialized) address.clearFocus()
+        val page = buildAccountPage()
+        accountPageView = page
+        pageArea.removeAllViews()
+        pageArea.setPadding(0, if (toolbarHidden) 0 else topBarHeight, 0, 0)
+        pageArea.addView(page, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun refreshAccountPage() {
+        if (accountPageView != null) openAccountPage()
+    }
+
+    private fun closeAccountPage() {
+        if (accountPageView == null) return
+        accountPageView = null
+        renderActiveTab()
+    }
+
+    private fun buildAccountPage(): View {
+        val manager = sync
+        val signedIn = manager != null && manager.isSignedIn()
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(28))
+            setBackgroundColor(bg)
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(
+            glyphButton("\u2190") { closeAccountPage() },
+            LinearLayout.LayoutParams(dp(40), dp(40))
+        )
+        header.addView(TextView(this).apply {
+            text = "Account"
+            textSize = 22f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(8), 0, 0, 0)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        column.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        val identity = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = rounded(surface, dp(20))
+        }
+        identity.addView(
+            buildAvatarView(dp(56)),
+            LinearLayout.LayoutParams(dp(56), dp(56)).apply { rightMargin = dp(14) }
+        )
+        val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        labels.addView(TextView(this).apply {
+            text = if (signedIn && manager != null) {
+                manager.accountName().ifBlank { manager.accountLogin() }
+            } else "Guest"
+            textSize = 18f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(-1, -2))
+        labels.addView(TextView(this).apply {
+            text = if (signedIn && manager != null) "@" + manager.accountLogin()
+            else "Local profile \u00b7 nothing is uploaded"
+            textSize = 13f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        }, LinearLayout.LayoutParams(-1, -2))
+        if (signedIn && manager != null) {
+            labels.addView(TextView(this).apply {
+                text = manager.stateText() + " \u00b7 " + manager.lastSyncedLabel()
+                textSize = 12f
+                setTextColor(
+                    if (manager.lastError().isNotBlank()) Color.rgb(217, 48, 37) else accent
+                )
+                setPadding(0, dp(4), 0, 0)
+            }, LinearLayout.LayoutParams(-1, -2))
+        }
+        identity.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+        column.addView(identity, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+
+        val slot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(slot, LinearLayout.LayoutParams(-1, -2))
+
+        if (manager == null) {
+            column.addView(bodyText("Sync is not available in this profile."))
+        } else if (signedIn) {
+            column.addView(sectionLabel("WHAT YOU SYNC"))
+            column.addView(switchRow(
+                "Sync everything",
+                "Master switch for the categories below",
+                manager.syncEverything()
+            ) { enabled ->
+                manager.setSyncEverything(enabled)
+                refreshAccountPage()
+            }, LinearLayout.LayoutParams(-1, -2))
+            val categories = listOf(
+                Triple(BrowserSyncManager.CAT_BOOKMARKS, "Bookmarks", "Saved pages, including deletions"),
+                Triple(BrowserSyncManager.CAT_HISTORY, "History", "Your latest 1,000 pages"),
+                Triple(BrowserSyncManager.CAT_TABS, "Open tabs", "Tabs on your other devices"),
+                Triple(
+                    BrowserSyncManager.CAT_PASSWORDS,
+                    "Passwords & Autofill",
+                    "Encrypted with your sync passphrase"
+                ),
+                Triple(BrowserSyncManager.CAT_SETTINGS, "Settings", "Theme, search engine, ad blocking")
+            )
+            categories.forEach { entry ->
+                column.addView(switchRow(
+                    entry.second,
+                    entry.third,
+                    manager.categoryEnabled(entry.first),
+                    manager.syncEverything()
+                ) { value ->
+                    if (entry.first == BrowserSyncManager.CAT_PASSWORDS && value &&
+                        !manager.hasVaultPassphrase()
+                    ) {
+                        showPassphraseDialog()
+                        return@switchRow
+                    }
+                    if (!manager.setCategoryEnabled(entry.first, value)) {
+                        showPassphraseDialog()
+                    } else {
+                        refreshAccountPage()
+                    }
+                }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+            }
+            column.addView(settingsRow(
+                "Sync passphrase",
+                if (manager.hasVaultPassphrase()) "Unlocked on this device"
+                else "Required before passwords sync"
+            ) { showPassphraseDialog() })
+            column.addView(settingsRow("Sync now", "Last synced " + manager.lastSyncedLabel()) {
+                manager.syncNow()
+                Toast.makeText(this, "Sync started", Toast.LENGTH_SHORT).show()
+                refreshAccountPage()
+            })
+            if (manager.gistUrl().isNotBlank()) {
+                column.addView(settingsRow("View the sync gist on GitHub", "Private to your account") {
+                    openInNewTab(manager.gistUrl())
+                })
+            }
+            val errorText = manager.lastError()
+            if (errorText.isNotBlank()) {
+                column.addView(TextView(this).apply {
+                    text = errorText
+                    textSize = 12f
+                    setTextColor(Color.rgb(217, 48, 37))
+                    setPadding(dp(4), dp(10), dp(4), 0)
+                })
+            }
+            column.addView(settingsRow("Turn off sync", "Keeps this device's data") {
+                confirmSignOut()
+            })
+        } else {
+            column.addView(sectionLabel("SYNC"))
+            column.addView(bodyText(
+                "Sign in with GitHub to sync bookmarks, history, open tabs, settings and an " +
+                    "encrypted password vault through a private Gist. No GitHub password is " +
+                    "ever typed into Uniq."
+            ))
+            column.addView(actionButton("Sign in with GitHub") {
+                startSignInFlow(slot)
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        }
+
+        column.addView(sectionLabel("PROFILE"))
+        if (signedIn && manager != null) {
+            column.addView(profileRow("Online", "@" + manager.accountLogin() + " \u00b7 synced"))
+            column.addView(bodyText("Uniq keeps one Guest and one Online profile. Turning sync off returns this profile to Guest."))
+        } else {
+            column.addView(profileRow("Guest", "Local browsing, nothing uploaded"))
+            column.addView(bodyText("Uniq keeps one Guest and one Online profile. Signing in turns this profile into the Online one."))
+        }
+
+        column.addView(settingsRow("Passwords & Autofill", "Saved logins on this device") {
+            showPasswordsPanel()
+        })
+        column.addView(settingsRow("Tabs from other devices", "Needs GitHub sync turned on") {
+            showDevicesPanel()
+        })
+
+        scroll.addView(column)
+        return scroll
+    }
+
+    private fun profileRow(title: String, detail: String): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        row.addView(TextView(this).apply {
+            text = title.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "G"
+            textSize = 14f
+            setTextColor(fg)
+            gravity = Gravity.CENTER
+            background = circle(surface)
+        }, LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(12) })
+        val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        labels.addView(TextView(this).apply {
+            text = title
+            textSize = 15f
+            setTextColor(fg)
+        })
+        labels.addView(TextView(this).apply {
+            text = detail
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, 0)
+        })
+        row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(TextView(this).apply {
+            text = "\u2713"
+            textSize = 15f
+            setTextColor(accent)
+            gravity = Gravity.CENTER
+        }, LinearLayout.LayoutParams(dp(24), -2))
+        return row
+    }
+
+    private fun startSignInFlow(slot: LinearLayout) {
+        val manager = sync ?: return
+        slot.removeAllViews()
+        slot.addView(bodyText("Contacting GitHub\u2026"))
+        manager.startDeviceFlow(
+            onCode = { code ->
+                runOnUiThread {
+                    slot.removeAllViews()
+                    slot.addView(sectionLabel("DEVICE CODE"))
+                    val codeRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = rounded(surface, dp(16))
+                        setPadding(dp(18), dp(14), dp(10), dp(14))
+                    }
+                    codeRow.addView(TextView(this).apply {
+                        text = code.userCode
+                        textSize = 26f
+                        letterSpacing = 0.16f
+                        setTextColor(accent)
+                        typeface = Typeface.create("monospace", Typeface.BOLD)
+                        setTextIsSelectable(true)
+                    }, LinearLayout.LayoutParams(0, -2, 1f))
+                    codeRow.addView(TextView(this).apply {
+                        text = "Copy"
+                        textSize = 13f
+                        setTextColor(accent)
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(dp(12), dp(8), dp(12), dp(8))
+                        isClickable = true
+                        setOnClickListener {
+                            copyToClipboard("Device code", code.userCode)
+                            Toast.makeText(this@BrowserActivity, "Code copied", Toast.LENGTH_SHORT)
+                                .show()
+                        }
+                    })
+                    slot.addView(codeRow, LinearLayout.LayoutParams(-1, -2))
+                    slot.addView(bodyText(
+                        "The code is copied. Open GitHub, enter it there and approve. You can " +
+                            "leave Uniq \u2014 this page finishes signing in when you come back."
+                    ))
+                    slot.addView(actionButton("Open GitHub") {
+                        copyToClipboard("Device code", code.userCode)
+                        openExternally(Intent(Intent.ACTION_VIEW, Uri.parse(code.verificationUri)))
+                    }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+                    slot.addView(bodyText("Waiting for GitHub\u2026"))
+                }
+            },
+            onError = { message ->
+                runOnUiThread {
+                    slot.removeAllViews()
+                    slot.addView(TextView(this).apply {
+                        text = message
+                        textSize = 13f
+                        setTextColor(Color.rgb(217, 48, 37))
+                        setPadding(dp(4), dp(8), dp(4), dp(8))
+                    })
+                    slot.addView(actionButton("Try again") { startSignInFlow(slot) },
+                        LinearLayout.LayoutParams(-1, -2))
+                }
+            },
+            onDone = {
+                runOnUiThread {
+                    avatarBitmap = null
+                    renderAvatar()
+                    sync?.avatarUrl()?.takeIf { it.isNotBlank() }?.let { loadAvatar(it) }
+                    refreshAccountPage()
+                    Toast.makeText(this, "Signed in to GitHub", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
     }
 
     private fun showProfilePopover() {
@@ -4799,6 +5108,7 @@ class BrowserActivity : Activity() {
                 sync?.signOut()
                 avatarBitmap = null
                 renderAvatar()
+                refreshAccountPage()
             }
             .setNegativeButton("Cancel", null)
             .show()
