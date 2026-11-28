@@ -4660,9 +4660,15 @@ class BrowserActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(0, dp(22), 0, dp(24))
         }
-        val colors = intArrayOf(
-            0xFF4285F4.toInt(), 0xFF8A5CF6.toInt(), 0xFFD97071.toInt(), 0xFFF4B400.toInt()
-        )
+        val colors = if (darkMode) {
+            intArrayOf(
+                0xFFA8CCE0.toInt(), 0xFF8FC8BA.toInt(), 0xFFC4CED6.toInt(), 0xFFDBBE88.toInt()
+            )
+        } else {
+            intArrayOf(
+                0xFF24526A.toInt(), 0xFF32756F.toInt(), 0xFF536475.toInt(), 0xFF8B6429.toInt()
+            )
+        }
         val word = SpannableString("Uniq")
         for (index in 0 until word.length) {
             word.setSpan(
