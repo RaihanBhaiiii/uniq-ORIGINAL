@@ -368,9 +368,9 @@ class BrowserActivity : Activity() {
 
     private fun checkForRequiredUpdate() {
         val installedVersion = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: BuildConfig.VERSION_NAME
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.2.1"
         } catch (_: Throwable) {
-            BuildConfig.VERSION_NAME
+            "1.2.1"
         }
         AppUpdate.check(installedVersion) { update ->
             if (update != null && !isFinishing && !isDestroyed && forceUpdateOverlay == null) {
@@ -6437,7 +6437,7 @@ class BrowserActivity : Activity() {
             letterSpacing = 0.18f
             gravity = Gravity.CENTER
             setPadding(0, dp(20), 0, dp(20))
-            isTextSelectable = true
+            setTextIsSelectable(true)
         }
         panel.addView(codeView, LinearLayout.LayoutParams(-1, -2))
         var shownCode = ""
