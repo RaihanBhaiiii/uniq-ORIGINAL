@@ -268,7 +268,6 @@ class BrowserActivity : Activity() {
     private var trendHeader: TextView? = null
     private var trendList: LinearLayout? = null
     private val trendRows = mutableListOf<LinearLayout>()
-    private var homeSearchPill: View? = null
 
     // WebView's stock UA carries legacy tokens ("Version/4.0", "; wv") and an old Chrome
     // number, which makes Google serve its ancient basic-HTML results page. Report a plain
@@ -336,9 +335,15 @@ class BrowserActivity : Activity() {
                 }
             }
         }
-        if (startUrl.isNullOrBlank() && !standaloneMode) restoreSession()
-        if (tabs.isEmpty()) addTab() else renderActiveTab()
-        if (!startUrl.isNullOrBlank()) pendingUrl = startUrl
+        if (!standaloneMode) restoreSession()
+        if (startUrl.isNullOrBlank()) {
+            if (tabs.isEmpty()) addTab() else renderActiveTab()
+        } else {
+            // A link opened from another app gets its own tab, so the pages that were
+            // open before the process died are still waiting in the tab switcher.
+            addTab()
+            pendingUrl = startUrl
+        }
         startBlocker()
         if (!standaloneMode) sync?.start()
         if (isOAuthCallback && initialIntent != null) handleGitHubOAuthCallback(initialIntent)
@@ -387,7 +392,7 @@ class BrowserActivity : Activity() {
             setPadding(dp(2), dp(6), dp(2), dp(6))
         }
         toolbarRow = toolbar
-        val home = iconButton(R.drawable.ic_home) { showHome() }
+        val home = iconButton(R.drawable.ic_home, "Home") { showHome() }
         homeButton = home
         toolbar.addView(home, LinearLayout.LayoutParams(dp(42), dp(44)))
         // Chrome's new-tab header has no omnibox: this spacer pushes the profile, tab
@@ -425,7 +430,7 @@ class BrowserActivity : Activity() {
             rightMargin = dp(4)
         })
 
-        val newTab = iconButton(R.drawable.ic_add) { addTab() }
+        val newTab = iconButton(R.drawable.ic_add, "New tab") { addTab() }
         newTabButton = newTab
         toolbar.addView(newTab, LinearLayout.LayoutParams(dp(44), dp(44)))
 
@@ -442,7 +447,7 @@ class BrowserActivity : Activity() {
         }
         toolbar.addView(tabsButton, LinearLayout.LayoutParams(dp(36), dp(29)).apply { rightMargin = dp(2) })
 
-        val more = iconButton(R.drawable.ic_more_vert) { showSidebar() }
+        val more = iconButton(R.drawable.ic_more_vert, "More options") { showSidebar() }
         moreButton = more
         toolbar.addView(more, LinearLayout.LayoutParams(dp(40), dp(44)))
 
@@ -628,7 +633,9 @@ class BrowserActivity : Activity() {
     }
 
     private fun updateTabsButton() {
-        if (::tabsButton.isInitialized) tabsButton.text = tabs.size.toString()
+        if (!::tabsButton.isInitialized) return
+        tabsButton.text = tabs.size.toString()
+        tabsButton.contentDescription = "Tabs, " + tabs.size + " open"
     }
 
     private fun buildHomePanel(): View {
@@ -709,7 +716,6 @@ class BrowserActivity : Activity() {
             contentDescription = "Search or type a URL"
             setOnClickListener { openHomeSearch() }
         }
-        homeSearchPill = pill
         pill.addView(TextView(this).apply {
             text = "Search or type a URL"
             textSize = 16f
@@ -955,27 +961,14 @@ class BrowserActivity : Activity() {
     }
 
     private fun openHomeSearch() {
-        // The home pill is halfway down the page, so the omnibox rises into the top bar
-        // instead of just appearing there; the pill fades under the incoming surface.
-        homeSearchPill?.animate()
-            ?.alpha(0f)
-            ?.scaleX(0.94f)
-            ?.scaleY(0.94f)
-            ?.setDuration(180L)
-            ?.start()
+        // The omnibox is ready to type into on the same frame as the tap; no entrance
+        // animation to sit through first.
         applyHomeChrome(false)
         if (::address.isInitialized) {
             address.animate().cancel()
-            address.alpha = 0f
-            address.translationY = dp(18).toFloat()
-            address.scaleX = 0.9f
-            address.animate()
-                .alpha(1f)
-                .translationY(0f)
-                .scaleX(1f)
-                .setDuration(220L)
-                .setInterpolator(DecelerateInterpolator())
-                .start()
+            address.alpha = 1f
+            address.translationY = 0f
+            address.scaleX = 1f
         }
         address.requestFocus()
         showKeyboard()
@@ -2122,8 +2115,7 @@ class BrowserActivity : Activity() {
         }
         if (suggestPanel.visibility != View.VISIBLE) {
             suggestPanel.visibility = View.VISIBLE
-            suggestPanel.alpha = 0f
-            suggestPanel.animate().alpha(1f).setDuration(120).start()
+            suggestPanel.alpha = 1f
         }
     }
 
@@ -2302,8 +2294,8 @@ class BrowserActivity : Activity() {
         // Opaque and the same colour as the toolbar, so neither the page nor the home
         // screen shows through the search and the bar joins the surface seamlessly.
         scrim.setBackgroundColor(bg)
+        scrim.alpha = 1f
         scrim.visibility = View.VISIBLE
-        scrim.animate().alpha(1f).setDuration(170).start()
         renderSuggestions(recentSuggestions(), "")
         if (url.isBlank()) showTrendingSearches() else hideTrendingSearches()
         showKeyboard()
@@ -2323,23 +2315,14 @@ class BrowserActivity : Activity() {
         }
         setToolbarControlsVisible(true)
         searchScrim?.let { scrim ->
-            scrim.animate().alpha(0f).setDuration(140).withEndAction {
-                if (!searchMode) scrim.visibility = View.GONE
-            }.start()
+            scrim.animate().cancel()
+            scrim.alpha = 0f
+            if (!searchMode) scrim.visibility = View.GONE
         }
         val tab = tabs.getOrNull(activeTab) ?: return
         applyTabChrome(tab)
         syncAddress(tab.url)
         applyHomeChrome(tab.url.isBlank())
-        if (tab.url.isBlank()) {
-            homeSearchPill?.apply {
-                animate().cancel()
-                alpha = 1f
-                scaleX = 1f
-                scaleY = 1f
-                visibility = View.VISIBLE
-            }
-        }
     }
 
     // The account avatar belongs to the home page only. Hiding it fully (width and alpha,
@@ -2617,11 +2600,12 @@ class BrowserActivity : Activity() {
         view.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
             if (topBarHeight == 0 || toolbarAnimating) return@setOnScrollChangeListener
             if (ignoreTopReset) {
+                // The first scroll report after a document starts is the page setting its
+                // own offset (a restored position, a jump to an anchor), never a gesture:
+                // it must not count towards hiding or revealing the bar.
                 ignoreTopReset = false
-                if (scrollY <= 0) {
-                    hideAccum = 0
-                    return@setOnScrollChangeListener
-                }
+                hideAccum = 0
+                return@setOnScrollChangeListener
             }
             if (::address.isInitialized && address.hasFocus()) {
                 hideAccum = 0
@@ -2758,34 +2742,23 @@ class BrowserActivity : Activity() {
         }
     }
 
+    // Panels open and close at once: a scrim that fades in and a card that slides up
+    // only delay the list the reader asked for, and closing should not wait for a
+    // fade-out before the page is usable again.
     private fun showOverlay(overlay: View) {
         activeOverlay?.let { previous -> if (previous !== overlay) root.removeView(previous) }
         activeOverlay = overlay
-        overlay.alpha = 0f
+        overlay.alpha = 1f
         root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
-        overlay.animate().alpha(1f).setDuration(160).start()
     }
 
     private fun hideOverlay(overlay: View) {
         if (activeOverlay === overlay) activeOverlay = null
         overlay.isClickable = false
-        overlay.animate().alpha(0f).setDuration(120).withEndAction {
-            try {
-                root.removeView(overlay)
-            } catch (_: Throwable) {
-            }
-        }.start()
-    }
-
-    private fun animatePanelIn(panel: View) {
-        panel.alpha = 0f
-        panel.translationY = dp(26).toFloat()
-        panel.animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setDuration(220)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
+        try {
+            root.removeView(overlay)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun showTabSwitcher() {
@@ -2999,7 +2972,6 @@ class BrowserActivity : Activity() {
         scroll.addView(list)
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
-        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -3066,6 +3038,8 @@ class BrowserActivity : Activity() {
             val removed = tabs.removeAt(index)
             removed.startScript?.remove()
             removed.webView?.let { detach(it); it.stopLoading(); it.destroy() }
+            // Closing a tab to the left of the active one must keep the same page active.
+            if (index < activeTab) activeTab--
             activeTab = activeTab.coerceAtMost(tabs.lastIndex)
         }
         renderActiveTab()
@@ -3430,28 +3404,16 @@ class BrowserActivity : Activity() {
                 bottomMargin = dp(20)
             }
         )
-        // The card must unfold out of the menu button itself, not from a fixed offset
-        // below the toolbar, so its top-right corner is parked on that button.
-        panel.pivotX = panelWidth.toFloat()
-        panel.pivotY = 0f
-        panel.scaleX = 0.2f
-        panel.scaleY = 0.2f
-        panel.alpha = 0f
+        // The card is parked on the menu button itself, not at a fixed offset below the
+        // toolbar, so its top-right corner sits where the button is.
         showOverlay(overlay)
-        overlay.post {
-            anchorSidebarToMenu(overlay, panel)
-            panel.animate()
-                .scaleX(1f)
-                .scaleY(1f)
-                .alpha(1f)
-                .setDuration(240)
-                .setInterpolator(DecelerateInterpolator())
-                .start()
-        }
+        // Only the position is adjusted once the card has been measured, so the menu
+        // opens under the toolbar button in the same frame it is tapped.
+        overlay.post { anchorSidebarToMenu(overlay, panel) }
     }
 
-    // Lines the card's top-right corner up with the toolbar menu button, so the card grows
-    // exactly out of that button and its close corner sits where the button is.
+    // Lines the card's top-right corner up with the toolbar menu button, so the menu
+    // opens exactly under the button the reader tapped.
     private fun anchorSidebarToMenu(overlay: View, panel: View) {
         val anchor = moreButton ?: return
         if (!anchor.isShown || overlay.width == 0 || panel.width == 0) return
@@ -3476,14 +3438,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun dismissSidebar(overlay: View, panel: View) {
-        panel.animate()
-            .scaleX(0.2f)
-            .scaleY(0.2f)
-            .alpha(0f)
-            .setDuration(150)
-            .setInterpolator(DecelerateInterpolator())
-            .withEndAction { hideOverlay(overlay) }
-            .start()
+        hideOverlay(overlay)
     }
 
     // Round quick-action button for the menu card; dimmed when there is nothing to do.
@@ -3601,7 +3556,6 @@ class BrowserActivity : Activity() {
         }
 
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
-        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -3795,7 +3749,6 @@ class BrowserActivity : Activity() {
         populateDownloads(overlay, list)
         scheduleDownloadsRefresh(overlay, list)
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
-        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -4381,7 +4334,6 @@ class BrowserActivity : Activity() {
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
-        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -5135,12 +5087,14 @@ class BrowserActivity : Activity() {
         applySystemBars()
     }
 
-    private fun iconButton(icon: Int, action: () -> Unit): FrameLayout {
+    private fun iconButton(icon: Int, label: String? = null, action: () -> Unit): FrameLayout {
         // No selectable background: its rectangular ripple was visible as a box around
         // the round toolbar icons every time one was tapped.
         val frame = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
+            // Toolbar buttons are icon-only, so screen readers need the name spelled out.
+            if (label != null) contentDescription = label
             setOnClickListener { action() }
         }
         frame.addView(ImageView(this).apply {
@@ -5795,7 +5749,6 @@ class BrowserActivity : Activity() {
                 rightMargin = dp(10)
             }
         )
-        animatePanelIn(card)
         showOverlay(overlay)
     }
 
@@ -5909,7 +5862,6 @@ class BrowserActivity : Activity() {
             startGitHubOAuthSignIn()
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
-        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -6055,7 +6007,6 @@ class BrowserActivity : Activity() {
         scroll.addView(body)
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
-        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -6213,7 +6164,6 @@ class BrowserActivity : Activity() {
         scroll.addView(body)
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
-        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -6513,7 +6463,6 @@ class BrowserActivity : Activity() {
         }
 
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
-        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -6774,7 +6723,6 @@ class BrowserActivity : Activity() {
         }
 
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
-        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -7049,7 +6997,6 @@ class BrowserActivity : Activity() {
         }
 
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
-        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
@@ -7180,7 +7127,6 @@ class BrowserActivity : Activity() {
         })
 
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
-        animatePanelIn(panel)
         showOverlay(overlay)
     }
 
