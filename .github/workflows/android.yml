@@ -39,6 +39,7 @@ jobs:
           yes | sdkmanager --licenses >/dev/null
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Install Rust targets
         uses: dtolnay/rust-toolchain@stable
@@ -58,10 +59,10 @@ jobs:
       - name: Run unit tests
         run: gradle :app:testDebugUnitTest
 
-      # Android 15+ devices run on 16 KB memory pages, and Play rejects native libraries
-      # whose LOAD segments are aligned below that. NDK 27 emits 16 KB alignment, so this
-      # check only fires if the toolchain or flags ever drift.
-      - name: Verify 16 KB page alignment of the native libraries
+      # Android 15+ devices can run on 16 KB memory pages and Play requires the 64-bit
+      # libraries to be aligned for them. native-adblock/.cargo/config.toml raises the
+      # maximum page size for that ABI; the 32-bit library intentionally stays at 4 KB.
+      - name: Verify 16 KB page alignment of the arm64 library
         run: |
           set -euo pipefail
           failed=0
@@ -73,7 +74,7 @@ jobs:
                 failed=1
               fi
             done < <(readelf -lW "$so" | awk '$1 == "LOAD" {print $NF}')
-          done < <(find app/src/main/jniLibs -name '*.so')
+          done < <(find app/src/main/jniLibs/arm64-v8a -name '*.so')
           exit $failed
 
       - name: Build release APK
