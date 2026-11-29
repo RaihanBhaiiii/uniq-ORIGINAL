@@ -200,10 +200,13 @@ object FilterUpdater {
         if (!rulesFile.isFile || !resourcesFile.isFile ||
             rulesFile.length() !in 4096L..MAX_RULES_BYTES.toLong() ||
             resourcesFile.length() !in 2L..MAX_RESOURCES_BYTES.toLong()
-        ) return null
-        val text = rulesFile.readText(Charsets.UTF_8)
-        val resources = resourcesFile.readText(Charsets.UTF_8)
-        if (text.contains("||") && JSONArray(resources).length() > 0) Rules(text, resources) else null
+        ) {
+            null
+        } else {
+            val text = rulesFile.readText(Charsets.UTF_8)
+            val resources = resourcesFile.readText(Charsets.UTF_8)
+            if (text.contains("||") && JSONArray(resources).length() > 0) Rules(text, resources) else null
+        }
     } catch (_: Throwable) {
         null
     }
