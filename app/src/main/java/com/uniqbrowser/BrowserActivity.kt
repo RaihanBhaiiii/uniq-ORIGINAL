@@ -215,6 +215,8 @@ class BrowserActivity : Activity() {
     private var hideAccum = 0
     private var ignoreTopReset = false
     private var activeOverlay: View? = null
+    private var findBar: LinearLayout? = null
+    private var findField: EditText? = null
 
     private var refreshIndicator: View? = null
     private var pullTracking = false
@@ -350,8 +352,14 @@ class BrowserActivity : Activity() {
     }
 
     private fun applySystemBars() {
-        window.statusBarColor = bg
-        window.navigationBarColor = bg
+        if (Build.VERSION.SDK_INT < 35) {
+            window.statusBarColor = bg
+            window.navigationBarColor = bg
+        } else {
+            // Android 15+ lays every window out behind the system bars and ignores the bar
+            // colours, so the root insets itself instead (see buildBrowserUi).
+            window.setDecorFitsSystemWindows(false)
+        }
         // Rebuild the flag set from scratch so leaving a video fullscreen drops every
         // immersive/fullscreen bit and the status bar (clock, battery, wifi) comes back.
         var flags = 0
@@ -503,6 +511,22 @@ class BrowserActivity : Activity() {
 
         setContentView(root)
 
+        // Edge to edge is forced from Android 15 on: the root takes the status bar, the
+        // navigation bar and the keyboard as padding, which also keeps the address bar
+        // above the keyboard the way adjustResize used to.
+        if (Build.VERSION.SDK_INT >= 35) {
+            root.setOnApplyWindowInsetsListener { view, insets ->
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.ime()
+                )
+                if (view.paddingTop != bars.top || view.paddingBottom != bars.bottom) {
+                    view.setPadding(0, bars.top, 0, bars.bottom)
+                }
+                insets
+            }
+            root.requestApplyInsets()
+        }
+
         // Keep the keyboard down on launch: the omnibox must not take focus until the
         // user taps the search bar.
         address.clearFocus()
@@ -584,6 +608,7 @@ class BrowserActivity : Activity() {
 
     private fun renderActiveTab() {
         accountPageView = null
+        hideFindBar()
         if (tabs.isEmpty()) {
             tabs.add(BrowserTab())
             activeTab = 0
@@ -615,6 +640,32 @@ class BrowserActivity : Activity() {
             revealChrome()
         }
         updateTabsButton()
+        trimBackgroundWebViews()
+    }
+
+    // Each live WebView is a renderer of its own, so only the tabs closest to the active
+    // one stay in memory. The rest keep their address and scroll position and load again
+    // when they are picked, the same way Chrome discards background tabs.
+    private fun trimBackgroundWebViews() {
+        val live = tabs.withIndex().filter { it.value.webView != null }
+        if (live.size <= MAX_LIVE_TABS) return
+        val keep = live.sortedByDescending { it.value.lastActive }
+            .take(MAX_LIVE_TABS)
+            .map { it.index }
+            .toMutableSet()
+        keep.add(activeTab)
+        tabs.forEachIndexed { index, tab ->
+            if (index in keep) return@forEachIndexed
+            val web = tab.webView ?: return@forEachIndexed
+            rememberScroll(tab, web.scrollY)
+            tab.startScript?.remove()
+            tab.startScript = null
+            tab.documentStartReady = false
+            detach(web)
+            web.stopLoading()
+            web.destroy()
+            tab.webView = null
+        }
     }
 
     private fun applyTabChrome(tab: BrowserTab) {
@@ -1011,14 +1062,8 @@ class BrowserActivity : Activity() {
 
     private fun createWebView(tab: BrowserTab): WebView {
         return WebView(this).apply {
-            if (darkMode) {
-                setBackgroundColor(Color.rgb(24, 25, 27))
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
-                    WebSettingsCompat.setForceDark(settings, WebSettingsCompat.FORCE_DARK_ON)
-                }
-            } else {
-                setBackgroundColor(Color.WHITE)
-            }
+            if (darkMode) setBackgroundColor(Color.rgb(24, 25, 27)) else setBackgroundColor(Color.WHITE)
+            applyDarkMode(settings)
             settings.javaScriptEnabled = true
             applyDesktopSiteMode(this)
             settings.domStorageEnabled = true
@@ -1142,9 +1187,19 @@ class BrowserActivity : Activity() {
                     error: android.webkit.WebResourceError?
                 ) {
                     super.onReceivedError(view, request, error)
-                    if (request?.isForMainFrame == true && tabs.getOrNull(activeTab) === tab && pullRefreshing) {
+                    val mainFrame = request?.isForMainFrame == true
+                    if (mainFrame && tabs.getOrNull(activeTab) === tab && pullRefreshing) {
                         hideRefreshIndicator()
                     }
+                    if (!mainFrame || error == null) return
+                    // A cancelled load reports an unknown error and keeps its page.
+                    if (error.errorCode == WebViewClient.ERROR_UNKNOWN) return
+                    if (tabs.getOrNull(activeTab) !== tab) return
+                    showLoadError(
+                        tab,
+                        request?.url?.toString() ?: tab.url,
+                        error.description?.toString().orEmpty()
+                    )
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -1228,6 +1283,14 @@ class BrowserActivity : Activity() {
                     }
                     transport.webView = probe
                     message.sendToTarget()
+                    // A popup that never navigates must not keep its probe WebView alive.
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        if (!handled) {
+                            handled = true
+                            probe.stopLoading()
+                            probe.destroy()
+                        }
+                    }, POPUP_PROBE_TIMEOUT_MS)
                     return true
                 }
 
@@ -1281,6 +1344,25 @@ class BrowserActivity : Activity() {
     private fun rememberScroll(tab: BrowserTab, scrollY: Int) {
         if (tab.url.isBlank()) return
         if (scrollY > 0) tab.scrollByUrl[tab.url] = scrollY else tab.scrollByUrl.remove(tab.url)
+    }
+
+    // FORCE_DARK is deprecated and current WebViews ignore it, so pages stayed bright in
+    // dark mode. Algorithmic darkening is the supported replacement; the flag remains as
+    // the fallback for engines that predate it.
+    private fun applyDarkMode(settings: WebSettings) {
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, darkMode)
+                return
+            }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
+                WebSettingsCompat.setForceDark(
+                    settings,
+                    if (darkMode) WebSettingsCompat.FORCE_DARK_ON else WebSettingsCompat.FORCE_DARK_OFF
+                )
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun applyDesktopSiteMode(web: WebView) {
@@ -1992,7 +2074,7 @@ class BrowserActivity : Activity() {
 
     private fun fetchSuggestions(query: String, token: Int) {
         thread(name = "uniq-suggestions") {
-            val asUrl = if (looksLikeUrl(query)) normalizeUrl(query) else null
+            val asUrl = if (UrlTools.looksLikeUrl(query)) UrlTools.normalizeUrl(query) else null
             // Chromium's history provider matches the URL and the page title, top three.
             val local = historySuggestions(query, 3)
             val remote = try {
@@ -2458,7 +2540,7 @@ class BrowserActivity : Activity() {
         }
         val target = resolveAddress(raw)
         // Only typed queries are remembered for the empty-state list, never page URLs.
-        if (!looksLikeUrl(raw)) recordSearch(raw)
+        if (!UrlTools.looksLikeUrl(raw)) recordSearch(raw)
         hideKeyboard()
         address.clearFocus()
         navigate(target)
@@ -2478,43 +2560,10 @@ class BrowserActivity : Activity() {
         }
     }
 
-    private fun looksLikeUrl(raw: String): Boolean {
-        val value = raw.trim()
-        if (value.startsWith("https://", true) || value.startsWith("http://", true)) return true
-        if (isLocalAddress(value)) return true
-        return value.isNotEmpty() && !value.contains(' ') && value.contains('.') &&
-            !value.startsWith(".")
-    }
-
-    private fun isLocalAddress(value: String): Boolean {
-        val candidate = value.substringAfter("://", value).substringBefore('/').substringBefore('?')
-        val host = Uri.parse("http://$candidate").host?.lowercase(Locale.ROOT) ?: return false
-        if (host == "localhost" || host.endsWith(".local") || host.endsWith(".lan") ||
-            host.endsWith(".home") || host.endsWith(".internal")
-        ) return true
-        val octets = host.split('.')
-        if (octets.size != 4 || octets.any { it.isEmpty() || it.any { ch -> !ch.isDigit() } }) return false
-        val ip = octets.mapNotNull { it.toIntOrNull() }
-        if (ip.size != 4 || ip.any { it !in 0..255 }) return false
-        return ip[0] == 10 || ip[0] == 127 ||
-            (ip[0] == 172 && ip[1] in 16..31) ||
-            (ip[0] == 192 && ip[1] == 168) ||
-            (ip[0] == 169 && ip[1] == 254)
-    }
-
-    private fun normalizeUrl(raw: String): String {
-        val value = raw.trim()
-        return if (value.startsWith("http://", true) || value.startsWith("https://", true)) {
-            value
-        } else if (isLocalAddress(value)) {
-            "http://$value"
-        } else {
-            "https://$value"
-        }
-    }
-
+    // Address parsing lives in UrlTools so it can be unit tested without Android.
     private fun resolveAddress(raw: String): String =
-        if (looksLikeUrl(raw)) normalizeUrl(raw) else searchEngine.query + Uri.encode(raw)
+        if (UrlTools.looksLikeUrl(raw)) UrlTools.normalizeUrl(raw)
+        else searchEngine.query + Uri.encode(raw)
 
     private fun hideKeyboard() {
         if (!::address.isInitialized) return
@@ -2575,6 +2624,7 @@ class BrowserActivity : Activity() {
         progress.progress = 0
         web.loadUrl(url)
         updateTabsButton()
+        trimBackgroundWebViews()
     }
 
     private fun showHome() {
@@ -2586,6 +2636,154 @@ class BrowserActivity : Activity() {
         tab.webView?.stopLoading()
         tab.url = ""
         renderActiveTab()
+    }
+
+    // Chrome-style find in page: a strip under the toolbar that searches the text of the
+    // current page as it is typed, with the match count and next/previous.
+    private fun showFindBar() {
+        val web = tabs.getOrNull(activeTab)?.webView ?: return
+        if (findBar != null) {
+            findField?.requestFocus()
+            return
+        }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(surface)
+            setPadding(dp(10), dp(4), dp(4), dp(4))
+        }
+        val status = TextView(this).apply {
+            textSize = 11f
+            setTextColor(muted)
+            setPadding(dp(8), 0, dp(8), 0)
+            visibility = View.GONE
+        }
+        val field = EditText(this).apply {
+            hint = "Find in page"
+            setHintTextColor(muted)
+            setTextColor(fg)
+            textSize = 14f
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setPadding(dp(14), 0, dp(14), 0)
+            background = rounded(omnibox, dp(20))
+        }
+        field.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(text: Editable?) {
+                val query = text?.toString().orEmpty()
+                if (query.isEmpty()) {
+                    web.clearMatches()
+                    status.visibility = View.GONE
+                } else {
+                    web.findAllAsync(query)
+                }
+            }
+        })
+        field.setOnEditorActionListener { _, actionId, event ->
+            if (actionId == EditorInfo.IME_ACTION_GO || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
+                web.findNext(true)
+                true
+            } else false
+        }
+        web.setFindListener { ordinal, matches, done ->
+            if (findBar === bar && done) {
+                status.visibility = View.VISIBLE
+                status.text = if (matches > 0) "$ordinal / $matches" else "No matches"
+            }
+        }
+        bar.addView(field, LinearLayout.LayoutParams(0, dp(36), 1f))
+        bar.addView(status, LinearLayout.LayoutParams(-2, -2))
+        bar.addView(glyphButton("\u2039") { web.findNext(false) }.apply { textSize = 20f },
+            LinearLayout.LayoutParams(dp(34), dp(36)))
+        bar.addView(glyphButton("\u203a") { web.findNext(true) }.apply { textSize = 20f },
+            LinearLayout.LayoutParams(dp(34), dp(36)))
+        bar.addView(glyphButton("\u2715") { hideFindBar() }.apply { textSize = 18f },
+            LinearLayout.LayoutParams(dp(36), dp(36)))
+        topBar.addView(bar, LinearLayout.LayoutParams(-1, -2))
+        findBar = bar
+        findField = field
+        refreshTopBarHeight()
+        field.requestFocus()
+    }
+
+    private fun hideFindBar() {
+        val bar = findBar ?: return
+        findBar = null
+        findField = null
+        tabs.getOrNull(activeTab)?.webView?.let { web ->
+            web.setFindListener(null)
+            web.clearMatches()
+        }
+        try {
+            topBar.removeView(bar)
+        } catch (_: Throwable) {
+        }
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+            ?.hideSoftInputFromWindow(bar.windowToken, 0)
+        refreshTopBarHeight()
+    }
+
+    // The toolbar grew or shrank by a strip, so the page padding has to follow it.
+    private fun refreshTopBarHeight() {
+        if (!::topBar.isInitialized) return
+        topBar.post {
+            if (!::topBar.isInitialized) return@post
+            topBarHeight = topBar.height
+            if (standaloneMode || toolbarAnimating) return@post
+            pageArea.setPadding(0, if (toolbarHidden) 0 else topBarHeight, 0, 0)
+            topBar.translationY = if (toolbarHidden) -topBarHeight.toFloat() else 0f
+            pageArea.getChildAt(0)?.translationY = 0f
+        }
+    }
+
+    // A failed load used to leave a white page with no explanation; this is the browser's
+    // own offline/error page, with the address and a retry.
+    private fun showLoadError(tab: BrowserTab, failingUrl: String, detail: String) {
+        if (tab.url.isBlank()) return
+        progress.visibility = View.GONE
+        hideRefreshIndicator()
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(bg)
+            setPadding(dp(32), dp(24), dp(32), dp(24))
+        }
+        page.addView(TextView(this).apply {
+            text = "This page didn't load"
+            textSize = 20f
+            setTextColor(fg)
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(-1, -2))
+        page.addView(TextView(this).apply {
+            text = detail.ifBlank { "Check your connection and try again." }
+            textSize = 14f
+            setTextColor(muted)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, 0)
+        }, LinearLayout.LayoutParams(-1, -2))
+        page.addView(TextView(this).apply {
+            text = displayUrl(failingUrl)
+            textSize = 12f
+            setTextColor(muted)
+            gravity = Gravity.CENTER
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            setPadding(0, dp(6), 0, 0)
+        }, LinearLayout.LayoutParams(-1, -2))
+        page.addView(actionButton("Try again") {
+            tab.url = failingUrl
+            renderActiveTab()
+            tabs.getOrNull(activeTab)?.webView?.loadUrl(failingUrl)
+        }, LinearLayout.LayoutParams(-2, -2).apply {
+            topMargin = dp(20)
+            gravity = Gravity.CENTER_HORIZONTAL
+        })
+        pageArea.removeAllViews()
+        pageArea.addView(page, FrameLayout.LayoutParams(-1, -1))
+        revealChrome()
     }
 
     private fun goBack() {
@@ -2824,7 +3022,25 @@ class BrowserActivity : Activity() {
             setTextColor(muted)
             setPadding(0, dp(8), 0, dp(8))
         }
-        panel.addView(countLabel, LinearLayout.LayoutParams(-1, -2))
+        val countRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        countRow.addView(countLabel, LinearLayout.LayoutParams(0, -2, 1f))
+        countRow.addView(TextView(this).apply {
+            text = "Close all"
+            textSize = 12f
+            setTextColor(accent)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(6), dp(4), dp(6))
+            isClickable = true
+            setOnClickListener {
+                closeAllTabs()
+                hideOverlay(overlay)
+                showTabSwitcher()
+            }
+        }, LinearLayout.LayoutParams(-2, -2))
+        panel.addView(countRow, LinearLayout.LayoutParams(-1, -2))
 
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         var renderList: () -> Unit = {}
@@ -3042,6 +3258,24 @@ class BrowserActivity : Activity() {
             if (index < activeTab) activeTab--
             activeTab = activeTab.coerceAtMost(tabs.lastIndex)
         }
+        renderActiveTab()
+    }
+
+    // Chrome's "close all tabs": everything shuts down and one fresh tab is left behind.
+    private fun closeAllTabs() {
+        tabs.forEach { tab ->
+            tab.startScript?.remove()
+            tab.startScript = null
+            tab.webView?.let { web ->
+                detach(web)
+                web.stopLoading()
+                web.destroy()
+            }
+            tab.webView = null
+        }
+        tabs.clear()
+        tabs.add(BrowserTab())
+        activeTab = 0
         renderActiveTab()
     }
 
@@ -3295,6 +3529,10 @@ class BrowserActivity : Activity() {
         body.addView(settingsRow("New incognito tab", "Nothing is saved to history") {
             dismissSidebar(overlay, panel)
             addTab(incognito = true)
+        })
+        body.addView(settingsRow("Find in page", "Search the text on this page") {
+            dismissSidebar(overlay, panel)
+            showFindBar()
         })
         body.addView(settingsRow("Add shortcut", "Pin a site to your home screen") {
             dismissSidebar(overlay, panel)
@@ -4589,6 +4827,7 @@ class BrowserActivity : Activity() {
                         .put("title", entry.value.title)
                         .put("group", entry.value.group)
                         .put("lastActive", entry.value.lastActive)
+                        .put("scroll", entry.value.scrollByUrl[entry.value.url] ?: 0)
                 )
             }
             val activeIndex = savable.indexOfFirst { it.index == activeTab }.coerceAtLeast(0)
@@ -4611,14 +4850,15 @@ class BrowserActivity : Activity() {
                 val entry = list.optJSONObject(index) ?: continue
                 val url = entry.optString("url")
                 val title = entry.optString("title").ifBlank { if (url.isBlank()) "New tab" else url }
-                restored.add(
-                    BrowserTab(
-                        title = title,
-                        url = url,
-                        group = entry.optString("group"),
-                        lastActive = entry.optLong("lastActive", System.currentTimeMillis())
-                    )
+                val tab = BrowserTab(
+                    title = title,
+                    url = url,
+                    group = entry.optString("group"),
+                    lastActive = entry.optLong("lastActive", System.currentTimeMillis())
                 )
+                val scroll = entry.optInt("scroll", 0)
+                if (scroll > 0 && url.isNotBlank()) tab.scrollByUrl[url] = scroll
+                restored.add(tab)
             }
         } catch (_: Throwable) {
             return
@@ -6177,6 +6417,12 @@ class BrowserActivity : Activity() {
         if (url.isNotBlank()) {
             labels.add("Copy address")
             actions.add { copyToClipboard("Address", url) }
+            labels.add("Find in page")
+            actions.add { showFindBar() }
+            labels.add("Site permissions")
+            actions.add { showSitePermissionsPanel() }
+            labels.add(if (desktopSite) "Request desktop site: on" else "Request desktop site: off")
+            actions.add { setDesktopSite(!desktopSite) }
         }
         if (url.isNotBlank() && signedIn) {
             labels.add("Send to your devices")
@@ -7192,6 +7438,8 @@ class BrowserActivity : Activity() {
         const val ACTION_SHORTCUT_PINNED = "com.uniqbrowser.action.SHORTCUT_PINNED"
         const val LEGACY_INSTALL_SHORTCUT = "com.android.launcher.action.INSTALL_SHORTCUT"
         const val HISTORY_LIMIT = 300
+        const val MAX_LIVE_TABS = 4
+        const val POPUP_PROBE_TIMEOUT_MS = 8000L
         const val THEME_SYSTEM = 0
         const val THEME_LIGHT = 1
         const val THEME_DARK = 2

@@ -37,7 +37,7 @@ jobs:
       - name: Accept Android licenses and install build packages
         run: |
           yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Install Rust targets
@@ -54,6 +54,27 @@ jobs:
       - name: Build Android native libraries
         working-directory: native-adblock
         run: cargo ndk -t arm64-v8a -t armeabi-v7a --platform 24 -o ../app/src/main/jniLibs build --release
+
+      - name: Run unit tests
+        run: gradle :app:testDebugUnitTest
+
+      # Android 15+ devices run on 16 KB memory pages, and Play rejects native libraries
+      # whose LOAD segments are aligned below that. NDK 27 emits 16 KB alignment, so this
+      # check only fires if the toolchain or flags ever drift.
+      - name: Verify 16 KB page alignment of the native libraries
+        run: |
+          set -euo pipefail
+          failed=0
+          while IFS= read -r so; do
+            while IFS= read -r align; do
+              [ -z "$align" ] && continue
+              if [ "$((align))" -lt 16384 ]; then
+                echo "::error file=$so::LOAD segment alignment $align is below 16 KB"
+                failed=1
+              fi
+            done < <(readelf -lW "$so" | awk '$1 == "LOAD" {print $NF}')
+          done < <(find app/src/main/jniLibs -name '*.so')
+          exit $failed
 
       - name: Build release APK
         run: gradle :app:assembleRelease
@@ -89,12 +110,12 @@ jobs:
             echo "SIGNING_MODE=temporary" >> "$GITHUB_ENV"
             echo "No ANDROID_KEYSTORE_BASE64/ANDROID_KEYSTORE_PASSWORD secret: signed with a temporary key, so this APK cannot update an existing install." >> "$GITHUB_STEP_SUMMARY"
           fi
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
             --ks "$signing_key" --ks-key-alias "$alias_name" \
             --ks-pass "pass:$store_password" --key-pass "pass:$key_password" \
             --out app/build/outputs/apk/release/app-release.apk \
             app/build/outputs/apk/release/app-release-unsigned.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs \
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs \
             app/build/outputs/apk/release/app-release.apk
           rm -f "$signing_key"
 

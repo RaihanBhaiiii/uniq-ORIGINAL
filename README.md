@@ -13,7 +13,9 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Downloads use Android DownloadManager for the default public Downloads folder, or can be saved to a user-selected device or SD-card folder from the Downloads section. Custom-folder downloads appear in Uniq's download list and can be opened or removed there.
 - Bookmarks and a reading list kept on the device: save the open page from Settings, reopen or remove saved pages, with no account needed.
 - Chrome-style tab organization: a search field in the tab switcher, named tab groups (long-press a tab to assign one), inactive tabs marked after a day with one-tap cleanup, and a split view that shows the active tab above your most recently used other tab.
-- Long-press a link or image for a menu: open it in a new or incognito tab, copy the link address, copy the link text, download the image, or copy the image address. Long-press the address bar to copy the current address.
+- Long-press a link or image for a menu: open it in a new or incognito tab, copy the link address, copy the link text, download the image, or copy the image address. Long-press the address bar to copy the address, find in page, open site permissions, or request the desktop site.
+- Find in page from the menu or the address bar: a strip under the toolbar searches the text on the page as you type, with the match count and next/previous. A page that fails to load shows the reason and a retry instead of staying blank.
+- Background tabs are discarded like Chrome's: only the tabs around the active one keep a live WebView, and the rest reload at their saved scroll position when picked. Open tabs restore with their scroll position after a restart.
 - Popups and `target="_blank"` links open in their own tab instead of replacing the page being read, and Play Store pages are handed to the Play Store app when it is installed.
 - Per-site camera, microphone, and location permissions with a remembered Allow/Block choice per site, a Site permissions screen to review or reset them, and a Safety check that reviews Safe Browsing, blocking, stale permissions, saved logins, and the WebView version.
 - A local password store: Uniq offers to save a login when a form is submitted, autofills it on the next visit, and keeps it encrypted with a key held by the Android Keystore.
@@ -33,7 +35,7 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 
 ## Build and test
 
-The GitHub Actions workflow runs the Rust blocker smoke test, builds the native Android libraries, assembles the release APK, and signs and verifies it. Main-branch pushes and manual runs publish the APK as a uniquely tagged private GitHub Release asset; pull-request runs build and test without publishing.
+The GitHub Actions workflow runs the Rust blocker smoke test and the Kotlin unit tests, verifies 16 KB page alignment of the native libraries, builds the native Android libraries, assembles the release APK, and signs and verifies it. Main-branch pushes and manual runs publish the APK as a uniquely tagged private GitHub Release asset; pull-request runs build and test without publishing.
 
 ### Persistent release signing key
 
@@ -55,7 +57,7 @@ base64 -w0 uniq-release.jks   # paste into ANDROID_KEYSTORE_BASE64
 
 Without those secrets the build still succeeds but is signed with a temporary key generated for that run, and the run summary and release notes say so. The APK download link is written to the Actions run summary and requires access to this private repository. The workflow does not deploy GitHub Pages. The smoke test loads the same bundled Brave filter snapshot used by the app and checks that a known `doubleclick.net` ad request on a matching publisher page is blocked.
 
-For a local Android build, use JDK 17, Android SDK platform 35, NDK 27.2.12479018, Rust stable, and `cargo-ndk`:
+For a local Android build, use JDK 17, Android SDK platform 36, NDK 27.2.12479018, Rust stable, and `cargo-ndk`:
 
 ```sh
 cargo test --manifest-path native-adblock/Cargo.toml --test blocking_smoke
