@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Uniq Browser — Privacy Policy</title>
+<meta name="description" content="How Uniq Browser handles your data: on-device by default, optional end-to-end encrypted sync you control.">
+<style>
+  :root { color-scheme: dark light; }
+  body { margin: 0; font: 15px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: #14161a; color: #e6e9ef; }
+  main { max-width: 720px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 30px 0 8px; }
+  .tag { color: #9aa4b2; margin: 0 0 24px; }
+  a { color: #8ab4f8; }
+  ul { padding-left: 20px; }
+  li { margin: 4px 0; }
+  .card { background: #1c1f25; border-radius: 14px; padding: 16px 18px; margin: 18px 0; }
+  .todo { background: #4a2a12; border: 1px solid #b06024; border-radius: 8px; padding: 10px 12px; }
+  footer { color: #9aa4b2; border-top: 1px solid #2a2f37; margin-top: 36px; padding-top: 16px; font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Uniq Browser Privacy Policy</h1>
+  <p class="tag">Effective 29 November 2026 · Applies to the Uniq Browser Android app and this website</p>
+
+  <p class="todo"><strong>Before publishing:</strong> replace <code>[CONTACT EMAIL]</code> below with the address people should write to about privacy, and publish this page together with the home page on the same domain.</p>
+
+  <div class="card">
+    <strong>The short version.</strong> Uniq runs on your device. It has no server of its own,
+    no analytics, no advertising SDK and no crash reporting. Everything it remembers — history,
+    bookmarks, tabs, saved logins, settings — stays in the app's storage on your phone.
+    Signing in is optional, and if you do sign in, your sync data is encrypted on the device
+    before it is uploaded, to a file that belongs to you.
+  </div>
+
+  <h2>1. Data stored on your device</h2>
+  <p>Uniq keeps the following in its own private app storage, readable only by the app:</p>
+  <ul>
+    <li>Browsing history, bookmarks, the reading list, home-screen shortcuts and open tabs.</li>
+    <li>Saved logins, encrypted with a key held by the Android Keystore.</li>
+    <li>Per-site camera, microphone and location decisions.</li>
+    <li>Downloads you started and the settings you chose.</li>
+    <li>WebView data: cookies, caches and site storage, managed by the Android System WebView.</li>
+  </ul>
+  <p>None of this is sent anywhere unless you turn on sync. Uninstalling the app removes it.</p>
+
+  <h2>2. Optional sync — and why it is end-to-end encrypted</h2>
+  <p>If you sign in with GitHub or Google, Uniq saves one file containing your sync data
+  (bookmarks, history, open tabs, settings, and passwords if you enable that category) in a
+  place that belongs to your account:</p>
+  <ul>
+    <li><strong>GitHub</strong> — a private Gist in your GitHub account (OAuth <code>gist</code> scope).</li>
+    <li><strong>Google</strong> — a file in your Google Drive application data folder
+      (OAuth <code>drive.appdata</code> scope). That folder is hidden from the Drive interface,
+      is not visible to other apps, and is deleted when you remove Uniq's access or delete its app data.</li>
+  </ul>
+  <p>Before anything is uploaded, it is encrypted on your device with AES-256-GCM using a key
+  derived from a Sync Passphrase you choose (PBKDF2-HMAC-SHA256). Your passphrase and the key
+  never leave your device and are never stored by Uniq, so the storage provider holds ciphertext
+  only. Access tokens from the sign-in provider are stored in the app's private storage and are
+  used only to read and write that one sync file. GitHub's authorization code is exchanged by a
+  small Cloudflare Worker that holds the GitHub OAuth client secret; the token is returned to
+  your device and no browsing data passes through it.</p>
+
+  <h2>3. Google user data</h2>
+  <p>When you choose Google sign-in, Uniq requests only the
+  <code>https://www.googleapis.com/auth/drive.appdata</code> scope, together with your basic
+  profile (name, email address and avatar) so the account can be labelled inside the app.
+  Uniq uses Google user data solely to store and retrieve your own encrypted sync file.</p>
+  <p>Uniq's use and transfer of information received from Google APIs to any other app will
+  adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API
+  Services User Data Policy</a>, including the Limited Use requirements. Specifically: Uniq does
+  not sell Google user data, does not use it for advertising, does not use it to train or improve
+  generalised AI or machine-learning models, and does not allow humans to read it except where you
+  ask for support, where it is necessary for security or to comply with the law, or where the data
+  has been aggregated and anonymised.</p>
+
+  <h2>4. What Uniq does not do</h2>
+  <ul>
+    <li>No analytics, telemetry, crash reporting or advertising SDKs are included.</li>
+    <li>No account of its own: there is nothing to register, and Uniq has no user database.</li>
+    <li>No selling or sharing of personal data with third parties.</li>
+    <li>No reading of your browsing activity by Uniq; there is no server that could receive it.</li>
+  </ul>
+
+  <h2>5. Permissions</h2>
+  <ul>
+    <li><strong>Camera, microphone, location</strong> — requested only when a website asks, only
+      after you allow it, and the decision is remembered per site.</li>
+    <li><strong>Notifications</strong> — for media playback controls in the background.</li>
+    <li><strong>Storage</strong> — only on older Android versions, only to save downloads.</li>
+  </ul>
+
+  <h2>6. Downloads</h2>
+  <p>Files are saved by Android's DownloadManager to your public Downloads folder, or to a folder
+  you pick with the system file picker. Uniq does not upload downloaded files anywhere.</p>
+
+  <h2>7. Ad and tracker blocking</h2>
+  <p>Filter lists ship inside the app and are applied on the device. Uniq does not contact a
+  blocking service, and the pages you visit are not reported anywhere.</p>
+
+  <h2>8. Children</h2>
+  <p>Uniq is not directed at children under 13 and does not knowingly collect information from them.</p>
+
+  <h2>9. Your choices</h2>
+  <ul>
+    <li>Delete history, downloads, saved logins or all browsing data from the app's menu at any time.</li>
+    <li>Turn sync off, or sign out, from the account screen.</li>
+    <li>Revoke Uniq's access at the provider: GitHub → Settings → Applications, or Google Account →
+      Security → Third-party access. Revoking also removes the stored sync file.</li>
+    <li>Uninstalling the app deletes everything it stored on the device.</li>
+  </ul>
+
+  <h2>10. Changes</h2>
+  <p>If this policy changes, the new version is published on this page with a new effective date.</p>
+
+  <h2>11. Contact</h2>
+  <p>Questions about this policy: <a href="mailto:[CONTACT EMAIL]">[CONTACT EMAIL]</a></p>
+
+  <footer>
+    <a href="./index.html">Uniq Browser</a> · <a href="./terms.html">Terms of use</a>
+  </footer>
+</main>
+</body>
+</html>
