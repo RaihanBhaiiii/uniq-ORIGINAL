@@ -80,6 +80,7 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.uniqbrowser.sync.BrowserSyncManager
+import com.uniqbrowser.sync.GitHubClient
 import com.uniqbrowser.sync.ProfileStore
 import com.uniqbrowser.sync.ReceivedTab
 import com.uniqbrowser.sync.RemoteDevice
@@ -6121,8 +6122,102 @@ class BrowserActivity : Activity() {
             hideOverlay(overlay)
             startGitHubOAuthSignIn()
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
+        panel.addView(TextView(this).apply {
+            text = "Sign in with a code"
+            textSize = 13f
+            setTextColor(accent)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(14), dp(8), dp(4))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                hideOverlay(overlay)
+                startDeviceSignIn()
+            }
+        }, LinearLayout.LayoutParams(-1, -2))
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
         showOverlay(overlay)
+    }
+
+    // Device-code sign-in: Uniq shows a short code, GitHub approves it in any browser, and the
+    // app polls for the token. No browser handoff, no exchange service.
+    private fun startDeviceSignIn() {
+        val manager = sync ?: return
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        // A tap outside must not abandon a pending approval, so the overlay swallows it.
+        overlay.setOnClickListener { }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(20), dp(18), dp(20), dp(20))
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Sign in with a code"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(
+            glyphButton("\u2715") {
+                manager.cancelDeviceSignIn()
+                hideOverlay(overlay)
+            },
+            LinearLayout.LayoutParams(dp(40), dp(40))
+        )
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(bodyText("Uniq is asking GitHub for a one-time code\u2026"))
+        val codeView = TextView(this).apply {
+            text = "\u2026"
+            textSize = 24f
+            setTextColor(fg)
+            typeface = Typeface.MONOSPACE
+            letterSpacing = 0.18f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(20), 0, dp(20))
+            isTextSelectable = true
+        }
+        panel.addView(codeView, LinearLayout.LayoutParams(-1, -2))
+        var shownCode = ""
+        panel.addView(actionButton("Copy code") {
+            if (shownCode.isNotBlank()) copyToClipboard("GitHub code", shownCode)
+        }, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(settingsRow(
+            "Open github.com/login/device",
+            "Paste the code there and approve Uniq"
+        ) {
+            // Carrying the code over is the whole point of the row, so copy it and get out of
+            // the way of the page the code has to be typed into.
+            if (shownCode.isNotBlank()) copyToClipboard("GitHub code", shownCode)
+            hideOverlay(overlay)
+            openInNewTab(GitHubClient.DEVICE_VERIFICATION_URI)
+        })
+        panel.addView(settingsRow("Cancel", null) {
+            manager.cancelDeviceSignIn()
+            hideOverlay(overlay)
+        })
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        showOverlay(overlay)
+        manager.beginDeviceSignIn(
+            onCode = { code ->
+                shownCode = code.userCode
+                codeView.text = code.userCode
+            },
+            onDone = {
+                hideOverlay(overlay)
+                avatarBitmap = null
+                renderAvatar()
+                refreshAccountPage()
+                Toast.makeText(this, "Sync is on", Toast.LENGTH_SHORT).show()
+            },
+            onError = { message ->
+                hideOverlay(overlay)
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
+        )
     }
 
     private fun showManageSyncPanel() {

@@ -318,6 +318,66 @@ class BrowserSyncManager(
         clearPendingOAuth()
     }
 
+    // ------------------------------------------------------- device-code sign-in
+
+    // GitHub's device flow hands the token to whoever polls with the device code, so it needs
+    // no client secret and no exchange service: the user approves a short code in a browser and
+    // this thread collects the token. Nothing about the browser handoff above is reused.
+    @Volatile
+    private var deviceSignInActive = false
+
+    fun cancelDeviceSignIn() {
+        deviceSignInActive = false
+    }
+
+    fun beginDeviceSignIn(
+        onCode: (DeviceCode) -> Unit,
+        onDone: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        cancelDeviceSignIn()
+        deviceSignInActive = true
+        thread(name = "uniq-device-signin") {
+            try {
+                val code = GitHubClient.requestDeviceCode()
+                if (!deviceSignInActive) return@thread
+                main.post { onCode(code) }
+                var interval = code.intervalSeconds
+                val deadline = System.currentTimeMillis() + code.expiresInSeconds * 1000L
+                while (deviceSignInActive && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(interval * 1000L)
+                    if (!deviceSignInActive) return@thread
+                    when (val poll = GitHubClient.pollDeviceToken(code.deviceCode)) {
+                        is DevicePoll.Token -> {
+                            val failure = finishSignIn(poll.token)
+                            deviceSignInActive = false
+                            main.post { if (failure == null) onDone() else onError(failure) }
+                            return@thread
+                        }
+                        DevicePoll.SlowDown -> interval += 5
+                        DevicePoll.Pending -> Unit
+                    }
+                }
+                val stillWaiting = deviceSignInActive
+                deviceSignInActive = false
+                if (stillWaiting) {
+                    main.post { onError("That sign-in code expired. Start again.") }
+                }
+            } catch (t: Throwable) {
+                val wasActive = deviceSignInActive
+                deviceSignInActive = false
+                if (wasActive) main.post { onError(describeCodeSignIn(t)) }
+            }
+        }
+    }
+
+    private fun describeCodeSignIn(t: Throwable): String = when {
+        t is SyncHttpException && t.status == 404 -> "This GitHub app does not allow code sign-in."
+        t is SyncHttpException && t.status == 403 -> "GitHub refused the code request."
+        t is SyncHttpException -> "GitHub returned HTTP ${t.status}."
+        else -> t.message ?: "GitHub sign-in failed."
+    }
+
     fun completeOAuthCallback(
         code: String?,
         state: String?,
