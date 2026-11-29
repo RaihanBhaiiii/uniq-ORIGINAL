@@ -82,6 +82,7 @@ import androidx.webkit.WebViewFeature
 import com.uniqbrowser.sync.BrowserSyncManager
 import com.uniqbrowser.sync.ProfileStore
 import com.uniqbrowser.sync.ReceivedTab
+import com.uniqbrowser.sync.RemoteDevice
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -5472,6 +5473,19 @@ class BrowserActivity : Activity() {
                     refreshAccountPage()
                 }
             }
+
+            override fun onDeviceRevoked() {
+                runOnUiThread {
+                    avatarBitmap = null
+                    renderAvatar()
+                    refreshAccountPage()
+                    Toast.makeText(
+                        this@BrowserActivity,
+                        "This device was removed from sync",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
         }
 
     private fun loadAvatar(url: String) {
@@ -5760,7 +5774,7 @@ class BrowserActivity : Activity() {
         column.addView(settingsRow("Passwords & Autofill", "Saved logins on this device") {
             showPasswordsPanel()
         })
-        column.addView(settingsRow("Tabs from other devices", "Needs GitHub sync turned on") {
+        column.addView(settingsRow("Devices", "Synced devices and their tabs") {
             showDevicesPanel()
         })
 
@@ -5911,7 +5925,7 @@ class BrowserActivity : Activity() {
             hideOverlay(overlay)
             showPasswordsPanel()
         })
-        card.addView(settingsRow("Tabs from other devices", "Open or send a tab") {
+        card.addView(settingsRow("Devices", "Manage synced devices, open or send a tab") {
             hideOverlay(overlay)
             showDevicesPanel()
         })
@@ -5996,8 +6010,9 @@ class BrowserActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Turn off sync?")
             .setMessage(
-                "GitHub sync stops for this profile. Bookmarks, history, and passwords already " +
-                    "on this device stay where they are."
+                "GitHub sync stops for this profile and this device is removed from your " +
+                    "synced device list. Bookmarks, history, and passwords already on this " +
+                    "device stay where they are."
             )
             .setPositiveButton("Turn off") { _, _ ->
                 sync?.signOut()
@@ -6309,7 +6324,7 @@ class BrowserActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         header.addView(TextView(this).apply {
-            text = "Tabs from other devices"
+            text = "Devices"
             textSize = 20f
             setTextColor(fg)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -6322,38 +6337,39 @@ class BrowserActivity : Activity() {
 
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         if (!manager.isSignedIn()) {
-            body.addView(bodyText("Sign in to GitHub to see tabs from your other devices."))
+            body.addView(bodyText("Sign in to GitHub to sync devices and their tabs."))
             body.addView(actionButton("Turn on sync\u2026") {
                 hideOverlay(overlay)
                 showSignInIntro()
             }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
         } else {
+            body.addView(bodyText(
+                "Signed in as @" + manager.accountLogin() + "  \u00b7  " + manager.stateText()
+            ))
+            body.addView(sectionLabel("THIS DEVICE"))
+            body.addView(deviceCard(manager.currentDevice(), removable = false) {})
             val devices = manager.otherDevices()
+            body.addView(sectionLabel("OTHER DEVICES"))
             if (devices.isEmpty()) {
                 body.addView(bodyText(
-                    "No other device has synced yet. Install Uniq on another device and sign in " +
-                        "with the same GitHub account."
+                    "No other device has synced yet. Sign in on another device with the same " +
+                        "GitHub account and it appears here."
                 ))
             } else {
                 devices.forEach { device ->
-                    body.addView(TextView(this).apply {
-                        text = device.name +
-                            (if (device.platform.isBlank()) "" else "  \u00b7  " + device.platform)
-                        textSize = 13f
-                        setTextColor(fg)
-                        typeface = Typeface.DEFAULT_BOLD
-                        setPadding(dp(4), dp(14), 0, dp(2))
-                    })
-                    body.addView(TextView(this).apply {
-                        text = "Active " + relativeTime(device.lastActiveAt)
-                        textSize = 11f
-                        setTextColor(muted)
-                        setPadding(dp(4), 0, 0, dp(6))
-                    })
+                    body.addView(
+                        deviceCard(device, removable = true) {
+                            confirmRemoveDevice(device) {
+                                hideOverlay(overlay)
+                                showDevicesPanel()
+                            }
+                        },
+                        LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+                    )
                     if (device.tabs.isEmpty()) {
                         body.addView(bodyText("No open tabs reported"))
                     } else {
-                        device.tabs.take(30).forEach { tab ->
+                        device.tabs.take(5).forEach { tab ->
                             val card = LinearLayout(this).apply {
                                 orientation = LinearLayout.VERTICAL
                                 setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -6383,6 +6399,15 @@ class BrowserActivity : Activity() {
                                 LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) }
                             )
                         }
+                        if (device.tabs.size > 5) {
+                            body.addView(settingsRow(
+                                (device.tabs.size - 5).toString() + " more tabs on this device",
+                                "Tap to see all of them"
+                            ) {
+                                hideOverlay(overlay)
+                                showDeviceTabs(device)
+                            })
+                        }
                     }
                 }
                 val current = tabs.getOrNull(activeTab)
@@ -6405,6 +6430,101 @@ class BrowserActivity : Activity() {
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
         showOverlay(overlay)
+    }
+
+    private fun deviceCard(
+        device: RemoteDevice,
+        removable: Boolean,
+        onRemove: () -> Unit
+    ): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(10), dp(10))
+            background = rounded(surface, dp(12))
+        }
+        val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        labels.addView(TextView(this).apply {
+            text = device.name
+            textSize = 14f
+            setTextColor(fg)
+            typeface = Typeface.DEFAULT_BOLD
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        val meta = mutableListOf<String>()
+        if (device.platform.isNotBlank()) meta.add(device.platform)
+        if (device.isCurrent) {
+            meta.add("Active now")
+        } else if (device.lastActiveAt > 0L) {
+            meta.add("Active " + relativeTime(device.lastActiveAt))
+        }
+        meta.add(
+            when (device.tabs.size) {
+                0 -> "No open tabs"
+                1 -> "1 open tab"
+                else -> device.tabs.size.toString() + " open tabs"
+            }
+        )
+        labels.addView(TextView(this).apply {
+            text = meta.joinToString("  \u00b7  ")
+            textSize = 11f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+        card.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+        if (device.isCurrent) {
+            card.addView(TextView(this).apply {
+                text = "This device"
+                textSize = 11f
+                setTextColor(accent)
+                setPadding(dp(8), 0, dp(4), 0)
+            })
+        } else if (removable) {
+            card.addView(TextView(this).apply {
+                text = "Remove"
+                textSize = 12f
+                setTextColor(Color.rgb(217, 48, 37))
+                setPadding(dp(10), dp(8), dp(8), dp(8))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onRemove() }
+            })
+        }
+        return card
+    }
+
+    private fun showDeviceTabs(device: RemoteDevice) {
+        if (device.tabs.isEmpty()) {
+            Toast.makeText(this, "No open tabs on that device", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = device.tabs.map { tab ->
+            tab.title.ifBlank { displayUrl(tab.url) }
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(device.name)
+            .setItems(labels) { _, which ->
+                device.tabs.getOrNull(which)?.let { openInNewTab(it.url) }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun confirmRemoveDevice(device: RemoteDevice, refresh: () -> Unit) {
+        AlertDialog.Builder(this)
+            .setTitle("Remove " + device.name + "?")
+            .setMessage(
+                "It stops syncing and disappears from your device list. Uniq signs out on that " +
+                    "device the next time it syncs; data already saved there stays on it."
+            )
+            .setPositiveButton("Remove") { _, _ ->
+                sync?.removeDevice(device.id)
+                Toast.makeText(this, "Removed " + device.name, Toast.LENGTH_SHORT).show()
+                refresh()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showAddressMenu() {

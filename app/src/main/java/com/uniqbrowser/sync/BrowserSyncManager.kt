@@ -26,7 +26,8 @@ data class RemoteDevice(
     val name: String,
     val platform: String,
     val lastActiveAt: Long,
-    val tabs: List<RemoteTab>
+    val tabs: List<RemoteTab>,
+    val isCurrent: Boolean = false
 )
 
 data class ReceivedTab(val url: String, val title: String, val from: String)
@@ -43,6 +44,10 @@ class BrowserSyncManager(
         fun onSyncStateChanged()
         fun onRemoteApplied(received: List<ReceivedTab>)
         fun onAccountChanged()
+
+        // Another device removed this one from the account, so the session ended without
+        // the user asking. Reported separately so the UI can say why.
+        fun onDeviceRevoked() {}
     }
 
     @Volatile
@@ -307,7 +312,27 @@ class BrowserSyncManager(
             .apply()
     }
 
+    // Signing out leaves a tombstone for this device and pushes it before the token is
+    // dropped, so the device disappears from every other device's list instead of lingering
+    // as "last active three weeks ago". The push is best effort: an offline device still
+    // signs out locally, and its entry ages out of the list on its own.
     fun signOut() {
+        val token = token()
+        val gistId = prefs.getString(KEY_GIST, "").orEmpty()
+        if (token.isNotBlank() && gistId.isNotBlank()) {
+            markDeviceRemoved(deviceId())
+            val payload = buildPayload().toString()
+            thread(name = "uniq-sync-signout") {
+                try {
+                    GitHubClient.updateGist(token, gistId, payload)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        clearLocalAccount()
+    }
+
+    private fun clearLocalAccount() {
         clearPendingOAuth()
         prefs.edit()
             .remove(KEY_TOKEN)
@@ -342,7 +367,10 @@ class BrowserSyncManager(
                 .putString(KEY_LOGIN, user.login)
                 .putString(KEY_NAME, user.name)
                 .putString(KEY_AVATAR, user.avatarUrl)
+                .putLong(KEY_SIGNED_IN_AT, System.currentTimeMillis())
                 .apply()
+            // Signing back in un-hides this device if it was removed earlier.
+            forgetOwnRemoval()
             val active = ProfileStore.active(context)
             if (active != null) {
                 ProfileStore.update(
@@ -628,16 +656,49 @@ class BrowserSyncManager(
     }
 
     private fun buildDevices(): JSONObject {
-        val merged = parseObject(prefs.getString(KEY_REMOTE_DEVICES, null)) ?: JSONObject()
-        merged.put(
-            deviceId(),
-            JSONObject()
-                .put("deviceName", deviceName())
-                .put("platform", platformName())
-                .put("lastActiveAt", System.currentTimeMillis())
-                .put("openTabs", openTabsJson())
-        )
+        val merged = pruneDevices(parseObject(prefs.getString(KEY_REMOTE_DEVICES, null)) ?: JSONObject())
+        val own = merged.optJSONObject(deviceId())
+        // A tombstone for this device must survive the heartbeat, otherwise the next push
+        // would resurrect a device that just signed out or was removed.
+        if (own == null || own.optLong("removedAt") <= 0L) {
+            merged.put(
+                deviceId(),
+                JSONObject()
+                    .put("deviceName", deviceName())
+                    .put("platform", platformName())
+                    .put("lastActiveAt", System.currentTimeMillis())
+                    .put("openTabs", openTabsJson())
+            )
+        }
+        prefs.edit().putString(KEY_REMOTE_DEVICES, merged.toString()).apply()
         return merged
+    }
+
+    // Removed devices are kept as tombstones for a while so the removal reaches devices that
+    // were offline when it happened; anything that has not synced in a month is gone for good.
+    private fun pruneDevices(devices: JSONObject): JSONObject {
+        val now = System.currentTimeMillis()
+        val staleBefore = now - STALE_DEVICE_MS
+        val tombstoneBefore = now - REMOVED_DEVICE_MS
+        val own = deviceId()
+        val drop = mutableListOf<String>()
+        val keys = devices.keys()
+        while (keys.hasNext()) {
+            val id = keys.next()
+            val item = devices.optJSONObject(id)
+            if (item == null) {
+                drop.add(id)
+                continue
+            }
+            val removedAt = item.optLong("removedAt")
+            if (removedAt > 0L) {
+                if (removedAt < tombstoneBefore) drop.add(id)
+            } else if (id != own && item.optLong("lastActiveAt") < staleBefore) {
+                drop.add(id)
+            }
+        }
+        drop.forEach { devices.remove(it) }
+        return devices
     }
 
     private fun mergedSharedTabs(remote: JSONArray?): JSONArray {
@@ -801,21 +862,34 @@ class BrowserSyncManager(
     private fun mergeDevices(remote: JSONObject?) {
         if (remote == null) return
         val own = deviceId()
-        val snapshot = parseObject(prefs.getString(KEY_REMOTE_DEVICES, null)) ?: JSONObject()
+        val snapshot = pruneDevices(parseObject(prefs.getString(KEY_REMOTE_DEVICES, null)) ?: JSONObject())
+        var revoked = false
         val keys = remote.keys()
         while (keys.hasNext()) {
             val id = keys.next()
-            if (id == own) continue
             val entry = remote.optJSONObject(id) ?: continue
+            if (id == own) {
+                val removedAt = entry.optLong("removedAt")
+                // Ignore the tombstone this device wrote itself before signing back in.
+                if (removedAt > 0L && removedAt >= prefs.getLong(KEY_SIGNED_IN_AT, 0L)) {
+                    revoked = true
+                }
+                continue
+            }
             val existing = snapshot.optJSONObject(id)
-            if (existing == null ||
-                entry.optLong("lastActiveAt") >= existing.optLong("lastActiveAt")
-            ) {
+            if (existing == null || deviceVersion(entry) >= deviceVersion(existing)) {
                 snapshot.put(id, entry)
             }
         }
         prefs.edit().putString(KEY_REMOTE_DEVICES, snapshot.toString()).apply()
+        if (revoked) {
+            clearLocalAccount()
+            main.post { listener.onDeviceRevoked() }
+        }
     }
+
+    private fun deviceVersion(item: JSONObject): Long =
+        maxOf(item.optLong("lastActiveAt"), item.optLong("removedAt"))
 
     private fun mergeSharedTabs(remote: JSONArray?): List<ReceivedTab> {
         val merged = mergedSharedTabs(remote)
@@ -941,7 +1015,7 @@ class BrowserSyncManager(
     // --------------------------------------------------------------- devices
 
     fun otherDevices(): List<RemoteDevice> {
-        val devices = parseObject(prefs.getString(KEY_REMOTE_DEVICES, null)) ?: return emptyList()
+        val devices = pruneDevices(parseObject(prefs.getString(KEY_REMOTE_DEVICES, null)) ?: return emptyList())
         val own = deviceId()
         val result = mutableListOf<RemoteDevice>()
         val keys = devices.keys()
@@ -949,27 +1023,91 @@ class BrowserSyncManager(
             val id = keys.next()
             if (id == own) continue
             val item = devices.optJSONObject(id) ?: continue
-            val tabs = mutableListOf<RemoteTab>()
-            val openTabs = item.optJSONArray("openTabs")
-            if (openTabs != null) {
-                for (index in 0 until openTabs.length()) {
-                    val tab = openTabs.optJSONObject(index) ?: continue
-                    val url = tab.optString("url")
-                    if (url.isBlank()) continue
-                    tabs.add(RemoteTab(tab.optString("title"), url))
-                }
-            }
+            if (item.optLong("removedAt") > 0L) continue
             result.add(
                 RemoteDevice(
                     id = id,
                     name = item.optString("deviceName").ifBlank { "A synced device" },
                     platform = item.optString("platform"),
                     lastActiveAt = item.optLong("lastActiveAt"),
-                    tabs = tabs
+                    tabs = tabsOf(item)
                 )
             )
         }
         return result.sortedByDescending { it.lastActiveAt }
+    }
+
+    fun currentDevice(): RemoteDevice {
+        val item = parseObject(prefs.getString(KEY_REMOTE_DEVICES, null))
+            ?.optJSONObject(deviceId())
+        return RemoteDevice(
+            id = deviceId(),
+            name = item?.optString("deviceName").orEmpty().ifBlank { deviceName() },
+            platform = item?.optString("platform").orEmpty().ifBlank { platformName() },
+            lastActiveAt = item?.optLong("lastActiveAt") ?: 0L,
+            tabs = tabsOf(item),
+            isCurrent = true
+        )
+    }
+
+    // Removing a device stores a tombstone instead of dropping the key, so every other
+    // device learns the entry is gone; the removed device signs itself out on its next pull.
+    fun removeDevice(id: String) {
+        if (id.isBlank() || id == deviceId() || !isSignedIn()) return
+        markDeviceRemoved(id)
+        // Tabs addressed to or from that device can never be delivered now.
+        prefs.edit()
+            .putString(
+                KEY_SHARED,
+                dropSharesFor(parseArray(prefs.getString(KEY_SHARED, null)), id).toString()
+            )
+            .apply()
+        pushInternal(force = true)
+        publish()
+    }
+
+    private fun markDeviceRemoved(id: String) {
+        val snapshot = parseObject(prefs.getString(KEY_REMOTE_DEVICES, null)) ?: JSONObject()
+        val now = System.currentTimeMillis()
+        val entry = snapshot.optJSONObject(id) ?: JSONObject()
+        entry.put("removedAt", now)
+        entry.put("lastActiveAt", now)
+        entry.remove("openTabs")
+        if (entry.optString("deviceName").isBlank()) entry.put("deviceName", deviceName())
+        if (entry.optString("platform").isBlank()) entry.put("platform", platformName())
+        snapshot.put(id, entry)
+        prefs.edit().putString(KEY_REMOTE_DEVICES, snapshot.toString()).apply()
+    }
+
+    private fun forgetOwnRemoval() {
+        val snapshot = parseObject(prefs.getString(KEY_REMOTE_DEVICES, null)) ?: return
+        val own = snapshot.optJSONObject(deviceId()) ?: return
+        if (own.optLong("removedAt") <= 0L) return
+        snapshot.remove(deviceId())
+        prefs.edit().putString(KEY_REMOTE_DEVICES, snapshot.toString()).apply()
+    }
+
+    private fun dropSharesFor(array: JSONArray, id: String): JSONArray {
+        val result = JSONArray()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            if (item.optString("targetDeviceId") == id) continue
+            if (item.optString("fromDevice") == id) continue
+            result.put(item)
+        }
+        return result
+    }
+
+    private fun tabsOf(item: JSONObject?): List<RemoteTab> {
+        val tabs = mutableListOf<RemoteTab>()
+        val openTabs = item?.optJSONArray("openTabs") ?: return tabs
+        for (index in 0 until openTabs.length()) {
+            val tab = openTabs.optJSONObject(index) ?: continue
+            val url = tab.optString("url")
+            if (url.isBlank()) continue
+            tabs.add(RemoteTab(tab.optString("title"), url))
+        }
+        return tabs
     }
 
     fun sendTab(url: String, title: String, targetDeviceId: String) {
@@ -1090,6 +1228,9 @@ class BrowserSyncManager(
         private const val KEY_LAST_SYNCED = "sync_last_at"
         private const val KEY_SETTINGS_AT = "sync_settings_at"
         private const val KEY_DEVICE_ID = "sync_device_id"
+        private const val KEY_SIGNED_IN_AT = "sync_signed_in_at"
+        private const val STALE_DEVICE_MS = 30L * 24L * 60L * 60L * 1000L
+        private const val REMOVED_DEVICE_MS = 90L * 24L * 60L * 60L * 1000L
         private const val KEY_REMOTE_DEVICES = "sync_remote_devices"
         private const val KEY_SHARED = "sync_shared_tabs"
         private const val KEY_OPENED_SHARES = "sync_opened_shares"
