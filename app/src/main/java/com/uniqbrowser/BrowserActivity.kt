@@ -368,9 +368,9 @@ class BrowserActivity : Activity() {
 
     private fun checkForRequiredUpdate() {
         val installedVersion = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.2.1"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.2.2"
         } catch (_: Throwable) {
-            "1.2.1"
+            "1.2.2"
         }
         AppUpdate.check(installedVersion) { update ->
             if (update != null && !isFinishing && !isDestroyed && forceUpdateOverlay == null) {
@@ -3668,11 +3668,6 @@ class BrowserActivity : Activity() {
                 dismissSidebar(overlay, panel)
                 startBlocker()
             })
-        } else {
-            body.addView(settingsRow("Filter rules", filterRulesSummary()) {
-                dismissSidebar(overlay, panel)
-                showFilterRulesPanel()
-            })
         }
 
         val desktopRow = LinearLayout(this).apply {
@@ -6676,82 +6671,13 @@ class BrowserActivity : Activity() {
             .show()
     }
 
-    // ------------------------------------------------------------- filter rules
-
-    private fun filterRulesSummary(): String {
-        val version = FilterUpdater.installedVersion(prefs)
-        val appliedAt = FilterUpdater.installedAt(prefs)
-        return if (version > 0 && appliedAt > 0L) {
-            "Version $version \u00b7 updated " + relativeTime(appliedAt)
-        } else if (version > 0) {
-            "Downloaded version $version"
-        } else {
-            "Bundled with this build"
-        }
-    }
-
-    // Called after the engine is ready, so a swap can never race the startup load.
+    // Called after the engine is ready; all network work runs on a background thread.
     private fun maybeCheckFilterUpdates() {
         if (!FilterUpdater.dueForCheck(prefs)) return
         if (!FilterUpdater.onUnmeteredNetwork(this)) return
-        thread(name = "uniq-filter-update") {
-            val outcome = FilterUpdater.check(applicationContext, prefs, force = false)
-            if (!outcome.applied) return@thread
-            runOnUiThread {
-                Toast.makeText(this@BrowserActivity, outcome.message, Toast.LENGTH_SHORT).show()
-            }
+        thread(name = "brave-filter-update") {
+            FilterUpdater.check(applicationContext, prefs)
         }
-    }
-
-    private fun showFilterRulesPanel() {
-        val column = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-        }
-        column.addView(TextView(this).apply {
-            text = filterRulesSummary()
-            textSize = 14f
-            setTextColor(fg)
-        })
-        column.addView(TextView(this).apply {
-            text = "Rules are checked weekly over Wi-Fi and must match the SHA-256 hash in the " +
-                "manifest before they replace the bundled copy, so a failed or partial download " +
-                "never leaves the browser without a blocker."
-            textSize = 12f
-            setTextColor(muted)
-            setPadding(0, dp(8), 0, 0)
-        })
-        val checkedAt = FilterUpdater.lastCheckedAt(prefs)
-        if (checkedAt > 0L) {
-            column.addView(TextView(this).apply {
-                text = "Last checked " + relativeTime(checkedAt)
-                textSize = 12f
-                setTextColor(muted)
-                setPadding(0, dp(8), 0, 0)
-            })
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Filter rules")
-            .setView(column)
-            .setPositiveButton("Check now") { _, _ -> checkFilterUpdatesNow() }
-            .setNegativeButton("Use bundled") { _, _ -> restoreBundledRules() }
-            .setNeutralButton("Close", null)
-            .show()
-    }
-
-    private fun checkFilterUpdatesNow() {
-        Toast.makeText(this, "Checking filter rules\u2026", Toast.LENGTH_SHORT).show()
-        thread(name = "uniq-filter-update") {
-            val outcome = FilterUpdater.check(applicationContext, prefs, force = true)
-            runOnUiThread {
-                Toast.makeText(this@BrowserActivity, outcome.message, Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    private fun restoreBundledRules() {
-        val outcome = FilterUpdater.resetToBundled(applicationContext, prefs)
-        Toast.makeText(this, outcome.message, Toast.LENGTH_LONG).show()
     }
 
     // ---------------------------------------------------- sync health + recovery

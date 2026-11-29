@@ -4,23 +4,23 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.MessageDigest
 
-// The filter rules ship inside the APK, so they are exactly as old as the build. This keeps a
-// verified copy in app storage and hands it to the native engine only after its SHA-256 matched
-// the manifest and the engine accepted it, so a bad, partial or tampered download can never
-// leave the browser without a blocker: on any failure the bundled rules stay in use.
+/** Downloads Brave's own adblock-rust data directly; no Uniq-hosted rules manifest is used. */
 object FilterUpdater {
-    // Served by the project's own Cloudflare Worker. It only ever proxies filter files from the
-    // Brave adblock-rust snapshot pinned in the Worker, so the app accepts content from one host.
-    const val MANIFEST_URL =
-        "https://uniq-github-oauth.tipuraihanff.workers.dev/filters/manifest.json"
-    private const val ALLOWED_HOST = "uniq-github-oauth.tipuraihanff.workers.dev"
+    private const val BRAVE_COMMITS_URL =
+        "https://api.github.com/repos/brave/adblock-rust/commits?path=data%2Fbrave&per_page=1"
+    private const val BRAVE_RAW_BASE = "https://raw.githubusercontent.com/brave/adblock-rust"
+    private val RULE_LISTS = listOf(
+        "brave-main-list.txt",
+        "brave-unbreak.txt",
+        "coin-miners.txt"
+    )
 
     private const val MAX_RULES_BYTES = 16 * 1024 * 1024
     private const val MAX_RESOURCES_BYTES = 4 * 1024 * 1024
@@ -29,141 +29,183 @@ object FilterUpdater {
     private const val DIR = "filter-rules"
     private const val RULES_FILE = "filters.txt"
     private const val RESOURCES_FILE = "brave-resources.json"
-
-    private const val KEY_VERSION = "filters_version"
+    private const val KEY_REVISION = "brave_filter_revision"
     private const val KEY_CHECKED_AT = "filters_checked_at"
     private const val KEY_APPLIED_AT = "filters_applied_at"
+    private val revisionPattern = Regex("^[0-9a-f]{40}$")
 
-    data class Rules(
-        val text: String,
-        val resources: String,
-        val version: Int,
-        val updatedAt: Long
-    )
-
+    data class Rules(val text: String, val resources: String)
     data class Outcome(val applied: Boolean, val message: String)
 
-    /** Rules to load at startup: the verified update when there is one, else the APK's copy. */
+    /** The current Brave snapshot, falling back to any verified legacy snapshot or APK assets. */
     fun load(context: Context, prefs: SharedPreferences): Rules {
-        val dir = File(context.filesDir, DIR)
-        val rules = File(dir, RULES_FILE)
-        val resources = File(dir, RESOURCES_FILE)
-        if (rules.isFile && resources.isFile) {
-            try {
-                val text = rules.readText()
-                val resourceText = resources.readText()
-                if (text.isNotBlank() && resourceText.isNotBlank()) {
-                    return Rules(
-                        text = text,
-                        resources = resourceText,
-                        version = prefs.getInt(KEY_VERSION, 0),
-                        updatedAt = prefs.getLong(KEY_APPLIED_AT, 0L)
-                    )
-                }
-            } catch (_: Throwable) {
-                // Fall through to the bundled copy.
-            }
+        val revision = prefs.getString(KEY_REVISION, null)
+        if (revision != null && revisionPattern.matches(revision)) {
+            readSnapshot(File(File(context.filesDir, DIR), revision))?.let { return it }
         }
-        return Rules(
-            text = readAsset(context, RULES_FILE),
-            resources = readAsset(context, RESOURCES_FILE),
-            version = 0,
-            updatedAt = 0L
-        )
+        // Older app versions stored the same Brave files directly under files/filter-rules.
+        readSnapshot(File(context.filesDir, DIR))?.let { return it }
+        return bundledOnly(context)
     }
 
-    fun bundledOnly(context: Context, prefs: SharedPreferences): Rules = Rules(
+    fun bundledOnly(context: Context): Rules = Rules(
         text = readAsset(context, RULES_FILE),
-        resources = readAsset(context, RESOURCES_FILE),
-        version = 0,
-        updatedAt = prefs.getLong(KEY_APPLIED_AT, 0L)
+        resources = readAsset(context, RESOURCES_FILE)
     )
-
-    fun installedVersion(prefs: SharedPreferences): Int = prefs.getInt(KEY_VERSION, 0)
-
-    fun installedAt(prefs: SharedPreferences): Long = prefs.getLong(KEY_APPLIED_AT, 0L)
 
     fun lastCheckedAt(prefs: SharedPreferences): Long = prefs.getLong(KEY_CHECKED_AT, 0L)
 
     fun dueForCheck(prefs: SharedPreferences): Boolean =
-        System.currentTimeMillis() - lastCheckedAt(prefs) > CHECK_INTERVAL_MS
+        System.currentTimeMillis() - lastCheckedAt(prefs) >= CHECK_INTERVAL_MS
 
-    // A silent weekly check must not spend mobile data: the rules are a few megabytes.
+    /** A silent refresh must not download several megabytes over a metered connection. */
     fun onUnmeteredNetwork(context: Context): Boolean = try {
         val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val network = manager?.activeNetwork ?: return false
-        val caps = manager.getNetworkCapabilities(network) ?: return false
-        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        val capabilities = manager.getNetworkCapabilities(network) ?: return false
+        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+            (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
     } catch (_: Throwable) {
         false
     }
 
-    /**
-     * Downloads the manifest and, when it is newer, replaces the stored rules in place. Runs on
-     * the calling thread; call it off the main thread. Never throws.
-     */
-    fun check(context: Context, prefs: SharedPreferences, force: Boolean): Outcome {
-        if (!force && !onUnmeteredNetwork(context)) {
-            return Outcome(false, "Rules update waits for Wi-Fi")
-        }
+    /** Runs off the main thread. A bad response or rejected list leaves the prior rules active. */
+    fun check(context: Context, prefs: SharedPreferences): Outcome {
+        if (!onUnmeteredNetwork(context)) return Outcome(false, "Waiting for Wi-Fi")
         return try {
-            val manifest = fetchManifest()
-            val version = manifest.optInt("version", 0)
-            if (version <= 0) return Outcome(false, "Rules manifest is invalid")
+            val revision = fetchLatestRevision()
             prefs.edit().putLong(KEY_CHECKED_AT, System.currentTimeMillis()).apply()
-            if (version <= installedVersion(prefs)) {
-                return Outcome(false, "Rules are up to date")
+            val currentRevision = prefs.getString(KEY_REVISION, null)
+            if (revision == currentRevision &&
+                readSnapshot(File(File(context.filesDir, DIR), revision)) != null
+            ) {
+                return Outcome(false, "Brave rules are current")
             }
-            val rulesEntry = manifest.optJSONObject("rules")
-                ?: return Outcome(false, "Rules manifest is incomplete")
-            val resourcesEntry = manifest.optJSONObject("resources")
-                ?: return Outcome(false, "Rules manifest is incomplete")
-            val rulesBytes = download(
-                rulesEntry.optString("url"),
-                MAX_RULES_BYTES,
-                rulesEntry.optString("sha256")
-            ) ?: return Outcome(false, "Rule download failed or did not match")
-            val resourceBytes = download(
-                resourcesEntry.optString("url"),
-                MAX_RESOURCES_BYTES,
-                resourcesEntry.optString("sha256")
-            ) ?: return Outcome(false, "Resource download failed or did not match")
-            val rulesText = String(rulesBytes, Charsets.UTF_8)
-            val resourcesText = String(resourceBytes, Charsets.UTF_8)
-            if (rulesText.length < 4096 || !rulesText.contains("||")) {
-                return Outcome(false, "Downloaded rules look empty")
+
+            val rulesBytes = ByteArrayOutputStream()
+            RULE_LISTS.forEachIndexed { index, name ->
+                val part = fetchBraveFile("$revision/data/brave/$name", MAX_RULES_BYTES)
+                val extraNewline = if (index == 0) 0 else 1
+                require(rulesBytes.size() + part.size + extraNewline <= MAX_RULES_BYTES) {
+                    "Brave's filter rules are larger than the supported limit"
+                }
+                if (index > 0) rulesBytes.write('\n'.code)
+                rulesBytes.write(part)
             }
-            // The engine swaps atomically, so live pages keep the old rules until this returns.
+            val resourcesBytes = fetchBraveFile(
+                "$revision/data/brave/brave-resources.json",
+                MAX_RESOURCES_BYTES
+            )
+            val rulesText = String(rulesBytes.toByteArray(), Charsets.UTF_8)
+            val resourcesText = String(resourcesBytes, Charsets.UTF_8)
+            require(rulesText.length >= 4096 && rulesText.contains("||")) {
+                "Brave's filter response looks empty"
+            }
+            require(JSONArray(resourcesText).length() > 0) {
+                "Brave's resource file is empty"
+            }
+
+            val revisionDir = File(File(context.filesDir, DIR), revision)
+            require(revisionDir.isDirectory || revisionDir.mkdirs()) {
+                "Could not prepare filter-rule storage"
+            }
+            writeAtomically(File(revisionDir, RULES_FILE), rulesBytes.toByteArray())
+            writeAtomically(File(revisionDir, RESOURCES_FILE), resourcesBytes)
+
+            // Swap the in-memory engine only after both upstream files are downloaded and valid.
             if (!NativeAdBlocker.nativeInit(rulesText, resourcesText)) {
-                return Outcome(false, "The new rules were rejected by the blocker")
+                return Outcome(false, "Brave's new rules were rejected by the blocker")
             }
-            val dir = File(context.filesDir, DIR).apply { mkdirs() }
-            writeAtomically(File(dir, RULES_FILE), rulesBytes)
-            writeAtomically(File(dir, RESOURCES_FILE), resourceBytes)
             val now = System.currentTimeMillis()
-            prefs.edit()
-                .putInt(KEY_VERSION, version)
+            val saved = prefs.edit()
+                .putString(KEY_REVISION, revision)
+                .putLong(KEY_CHECKED_AT, now)
                 .putLong(KEY_APPLIED_AT, now)
-                .apply()
-            Outcome(true, "Rules updated to version $version")
+                .commit()
+            if (!saved) return Outcome(false, "Could not save Brave's rules revision")
+            trimOldSnapshots(File(context.filesDir, DIR), revision)
+            Outcome(true, "Brave's rules updated to ${revision.take(7)}")
         } catch (failure: Throwable) {
-            Outcome(false, failure.message ?: "Rules update failed")
+            Outcome(false, failure.message ?: "Brave's filter update failed")
         }
     }
 
-    /** Drops the downloaded copy and reloads the APK's rules into the engine. */
-    fun resetToBundled(context: Context, prefs: SharedPreferences): Outcome = try {
-        File(context.filesDir, DIR).deleteRecursively()
-        prefs.edit().remove(KEY_VERSION).apply()
-        val bundled = bundledOnly(context, prefs)
-        if (!NativeAdBlocker.nativeInit(bundled.text, bundled.resources)) {
-            Outcome(false, "The bundled rules could not be reloaded")
-        } else {
-            Outcome(true, "Using the rules included in this build")
+    private fun fetchLatestRevision(): String {
+        val connection = openGithub(BRAVE_COMMITS_URL, apiRequest = true)
+        try {
+            if (connection.responseCode != 200) {
+                throw IllegalStateException("Brave update check HTTP ${connection.responseCode}")
+            }
+            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            require(body.length <= 128 * 1024) { "Brave's commit response is too large" }
+            val commits = JSONArray(body)
+            val revision = commits.optJSONObject(0)?.optString("sha").orEmpty().lowercase()
+            require(revisionPattern.matches(revision)) { "Brave's latest rules revision is invalid" }
+            return revision
+        } finally {
+            connection.disconnect()
         }
-    } catch (failure: Throwable) {
-        Outcome(false, failure.message ?: "Could not restore the bundled rules")
+    }
+
+    private fun fetchBraveFile(path: String, maxBytes: Int): ByteArray {
+        val connection = openGithub("$BRAVE_RAW_BASE/$path", apiRequest = false)
+        try {
+            if (connection.responseCode != 200) {
+                throw IllegalStateException("Brave filter file HTTP ${connection.responseCode}")
+            }
+            val output = ByteArrayOutputStream()
+            val chunk = ByteArray(64 * 1024)
+            connection.inputStream.use { input ->
+                while (true) {
+                    val count = input.read(chunk)
+                    if (count < 0) break
+                    if (count == 0) continue
+                    require(output.size() + count <= maxBytes) {
+                        "Brave's filter file is larger than the supported limit"
+                    }
+                    output.write(chunk, 0, count)
+                }
+            }
+            return output.toByteArray()
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun openGithub(url: String, apiRequest: Boolean): HttpURLConnection {
+        val parsed = URL(url)
+        require(parsed.protocol == "https" &&
+            parsed.host in setOf("api.github.com", "raw.githubusercontent.com") &&
+            parsed.userInfo == null
+        ) { "Only Brave's official GitHub hosts are allowed" }
+        return (parsed.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 60_000
+            instanceFollowRedirects = false
+            useCaches = false
+            setRequestProperty("User-Agent", "UniqBrowser Android")
+            setRequestProperty(
+                "Accept",
+                if (apiRequest) "application/vnd.github+json" else "text/plain, application/json"
+            )
+            if (apiRequest) setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+        }
+    }
+
+    private fun readSnapshot(directory: File): Rules? = try {
+        val rulesFile = File(directory, RULES_FILE)
+        val resourcesFile = File(directory, RESOURCES_FILE)
+        if (!rulesFile.isFile || !resourcesFile.isFile ||
+            rulesFile.length() !in 4096L..MAX_RULES_BYTES.toLong() ||
+            resourcesFile.length() !in 2L..MAX_RESOURCES_BYTES.toLong()
+        ) return null
+        val text = rulesFile.readText(Charsets.UTF_8)
+        val resources = resourcesFile.readText(Charsets.UTF_8)
+        if (text.contains("||") && JSONArray(resources).length() > 0) Rules(text, resources) else null
+    } catch (_: Throwable) {
+        null
     }
 
     private fun readAsset(context: Context, name: String): String = try {
@@ -176,66 +218,20 @@ object FilterUpdater {
         val temp = File(target.parentFile, target.name + ".tmp")
         temp.writeBytes(bytes)
         if (!temp.renameTo(target)) {
-            target.writeBytes(bytes)
-            temp.delete()
+            target.delete()
+            require(temp.renameTo(target)) { "Could not save Brave's filter data" }
         }
     }
 
-    private fun fetchManifest(): JSONObject {
-        val connection = openTrusted(MANIFEST_URL) ?: throw IllegalStateException("Rules host refused")
-        try {
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 20_000
-            if (connection.responseCode != 200) {
-                throw IllegalStateException("Rules manifest HTTP ${connection.responseCode}")
-            }
-            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            return JSONObject(text)
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    private fun download(url: String, maxBytes: Int, sha256: String): ByteArray? {
-        if (sha256.length != 64) return null
-        val connection = openTrusted(url) ?: return null
-        try {
-            connection.connectTimeout = 20_000
-            connection.readTimeout = 60_000
-            if (connection.responseCode != 200) return null
-            val buffer = ByteArrayOutputStream()
-            val chunk = ByteArray(64 * 1024)
-            connection.inputStream.use { stream ->
-                while (true) {
-                    val read = stream.read(chunk)
-                    if (read <= 0) break
-                    if (buffer.size() + read > maxBytes) return null
-                    buffer.write(chunk, 0, read)
-                }
-            }
-            val bytes = buffer.toByteArray()
-            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-            val hex = digest.joinToString("") { byte -> String.format("%02x", byte) }
-            return if (hex.equals(sha256, ignoreCase = true)) bytes else null
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    // Only the project's own Worker may serve rules, and only over HTTPS.
-    private fun openTrusted(url: String): HttpURLConnection? {
-        val parsed = try {
-            URL(url)
-        } catch (_: Throwable) {
-            return null
-        }
-        if (parsed.protocol != "https") return null
-        if (parsed.host != ALLOWED_HOST) return null
-        return (parsed.openConnection() as? HttpURLConnection)?.apply {
-            requestMethod = "GET"
-            setRequestProperty("Accept", "application/json, text/plain")
-            instanceFollowRedirects = false
-            useCaches = false
+    private fun trimOldSnapshots(directory: File, currentRevision: String) {
+        val snapshots = directory.listFiles()
+            ?.filter { it.isDirectory && revisionPattern.matches(it.name) }
+            ?.sortedByDescending { it.lastModified() }
+            .orEmpty()
+        var keptPrevious = false
+        snapshots.forEach { snapshot ->
+            if (snapshot.name == currentRevision) return@forEach
+            if (!keptPrevious) keptPrevious = true else snapshot.deleteRecursively()
         }
     }
 }

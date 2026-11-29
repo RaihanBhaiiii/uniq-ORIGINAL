@@ -32,7 +32,7 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Required app updates: each launch checks the Cloudflare Worker manifest using Semantic Versioning; an available newer version blocks the browser until its APK is downloaded and opened in Android's installer. Offline checks are ignored.
 - Open tabs and the active tab are saved on pause and restored on the next launch, so a restart does not lose your pages.
 - A native filtering engine compiled as JNI libraries for `arm64-v8a` and `armeabi-v7a`.
-- Bundled network filter lists and resource data for first-run use, plus a weekly update channel: rules are fetched over Wi-Fi from the project's Cloudflare Worker, checked against the SHA-256 in its manifest, refused if oversized or mismatched, and swapped into the native engine atomically. If anything about the update fails, the bundled rules stay in use.
+- Bundled network filter lists and resource data for first-run use, plus a silent weekly background refresh: the app checks the latest data commit in Brave's `adblock-rust` repository and downloads its filter lists and resource JSON directly from GitHub over unmetered Wi-Fi or Ethernet. It pins all files in one commit, checks their size and basic contents, and keeps the current rules if an update fails.
 - Request interception with domain-specific cosmetic CSS and scriptlet injection, plus an after-load pass on every main-frame navigation, so rules follow in-site link navigation to new hosts.
 - Extra hardening on top of the filter lists: generic ad-slot and ad-frame hiding, a gesture-aware `window.open` guard that drops popups the page opens without a recent user tap, and scriptlets that run once per document.
 - GitHub Actions builds and signs a minified release APK, then publishes it as a private GitHub Release asset on main-branch pushes and manual runs. Pull-request runs do not publish APKs.
@@ -42,7 +42,7 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 
 The app reads `https://uniq-browser.tipuraihanff.workers.dev/` at startup. The Worker should return JSON with `latestVersion`, `releaseNotes`, and `downloadUrl`. For a release, increase both `versionName` and `versionCode` in `app/build.gradle.kts`, publish the APK, and update the Worker values. The APK URL must be publicly downloadable over HTTPS, point to this app, and use the same signing key as the installed app. Android will still ask the user to confirm APK installation and may ask them to allow Uniq to install apps.
 
-The current app version is `1.2.1` (`versionCode` 4), matching the current Worker version. Its `downloadUrl` is intentionally still a placeholder until the next APK is published.
+The app version in this source is `1.2.2` (`versionCode` 5). The live Worker still advertises `1.2.1`, and its `downloadUrl` remains a placeholder; the Worker has not been changed. To test a forced upgrade after installing `1.2.2`, publish a Worker version higher than `1.2.2` and set a working APK URL.
 
 ## Build and test
 
@@ -106,6 +106,6 @@ Chrome's compromised-password checking needs Google's breach service, so Uniq do
 
 ## Important limits
 
-The platform web view does not expose the full network-request metadata available to a browser extension. Unavailable resource types are inferred from `Sec-Fetch-Dest` and `Accept` headers, so some type-specific filter rules may be less precise. Platform callbacks also do not cover every browser-internal or non-HTTP mechanism. Filter data is a pinned bundled snapshot and needs a future updater/release to refresh; this first build does not silently claim live list updates. Release signing is upgrade-compatible only while the persistent keystore secrets above are configured. A run without them falls back to a throwaway key, and an APK signed that way cannot update an existing install: uninstall the old APK first in that case. Nothing is published to a Play Store key; this project ships APKs directly.
+The platform web view does not expose the full network-request metadata available to a browser extension. Unavailable resource types are inferred from `Sec-Fetch-Dest` and `Accept` headers, so some type-specific filter rules may be less precise. Platform callbacks also do not cover every browser-internal or non-HTTP mechanism. Filter lists start from a bundled snapshot and refresh silently from a commit-pinned Brave `adblock-rust` snapshot when an unmetered Wi-Fi or Ethernet connection is available; the last working rules stay active if the update fails. Release signing is upgrade-compatible only while the persistent keystore secrets above are configured. A run without them falls back to a throwaway key, and an APK signed that way cannot update an existing install: uninstall the old APK first in that case. Nothing is published to a Play Store key; this project ships APKs directly.
 
 See [technical notes](docs/TECHNICAL_NOTES.md), [filter-list attribution](docs/FILTER-LISTS.md), and [third-party notices](THIRD_PARTY_NOTICES.md).
