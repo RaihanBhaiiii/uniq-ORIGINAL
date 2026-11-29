@@ -28,6 +28,7 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.provider.MediaStore
 import android.provider.DocumentsContract
 import android.os.Bundle
@@ -75,6 +76,7 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
@@ -87,6 +89,7 @@ import com.uniqbrowser.sync.RemoteDevice
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
@@ -217,6 +220,15 @@ class BrowserActivity : Activity() {
     private var hideAccum = 0
     private var ignoreTopReset = false
     private var activeOverlay: View? = null
+    private var forceUpdateOverlay: View? = null
+    private var forceUpdateInfo: AppUpdateInfo? = null
+    private var forceUpdateProgress: ProgressBar? = null
+    private var forceUpdateStatus: TextView? = null
+    private var forceUpdateButton: TextView? = null
+    private var forceUpdateInProgress = false
+    private var pendingUpdateInstallFile: File? = null
+    private var waitingForInstallPermission = false
+    private var forceUpdateBackCallback: android.window.OnBackInvokedCallback? = null
     private var findBar: LinearLayout? = null
     private var findField: EditText? = null
 
@@ -351,6 +363,235 @@ class BrowserActivity : Activity() {
         startBlocker()
         if (!standaloneMode) sync?.start()
         if (isOAuthCallback && initialIntent != null) handleGitHubOAuthCallback(initialIntent)
+        checkForRequiredUpdate()
+    }
+
+    private fun checkForRequiredUpdate() {
+        val installedVersion = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: BuildConfig.VERSION_NAME
+        } catch (_: Throwable) {
+            BuildConfig.VERSION_NAME
+        }
+        AppUpdate.check(installedVersion) { update ->
+            if (update != null && !isFinishing && !isDestroyed && forceUpdateOverlay == null) {
+                showForceUpdateScreen(update)
+            }
+        }
+    }
+
+    private fun showForceUpdateScreen(update: AppUpdateInfo) {
+        forceUpdateInfo = update
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(bg)
+            isClickable = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+            elevation = dp(24).toFloat()
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(28), dp(24), dp(28), dp(24))
+        }
+
+        val appIcon = ImageView(this).apply {
+            setImageDrawable(packageManager.getApplicationIcon(applicationInfo))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Uniq app icon"
+        }
+        content.addView(appIcon, LinearLayout.LayoutParams(dp(72), dp(72)).apply {
+            bottomMargin = dp(24)
+        })
+
+        content.addView(TextView(this).apply {
+            text = "Update required"
+            textSize = 25f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(fg)
+            gravity = Gravity.CENTER
+        }, LinearLayout.LayoutParams(-1, -2))
+
+        content.addView(TextView(this).apply {
+            text = "Version ${update.latestVersion}"
+            textSize = 14f
+            setTextColor(muted)
+            gravity = Gravity.CENTER
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        val notes = TextView(this).apply {
+            text = update.releaseNotes.ifBlank { "Install the latest version to continue using Uniq." }
+            textSize = 16f
+            setTextColor(fg)
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        content.addView(ScrollView(this).apply {
+            isFillViewport = false
+            addView(notes)
+        }, LinearLayout.LayoutParams(-1, 0, 1f).apply {
+            topMargin = dp(22)
+            bottomMargin = dp(20)
+        })
+
+        val status = TextView(this).apply {
+            textSize = 14f
+            setTextColor(muted)
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        forceUpdateStatus = status
+        content.addView(status, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(12)
+        })
+
+        val downloadProgress = ProgressBar(
+            this,
+            null,
+            android.R.attr.progressBarStyleHorizontal
+        ).apply {
+            max = 100
+            progress = 0
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(surface)
+            visibility = View.GONE
+        }
+        forceUpdateProgress = downloadProgress
+        content.addView(downloadProgress, LinearLayout.LayoutParams(-1, dp(8)).apply {
+            bottomMargin = dp(16)
+        })
+
+        val button = TextView(this).apply {
+            text = "Update Now"
+            textSize = 16f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            background = rounded(accent, dp(14))
+            setOnClickListener { beginUpdateDownload() }
+        }
+        forceUpdateButton = button
+        content.addView(button, LinearLayout.LayoutParams(-1, dp(54)))
+
+        overlay.addView(content, FrameLayout.LayoutParams(-1, -1))
+        root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        overlay.bringToFront()
+        overlay.requestFocus()
+        forceUpdateOverlay = overlay
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            val callback = android.window.OnBackInvokedCallback { }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY,
+                callback
+            )
+            forceUpdateBackCallback = callback
+        }
+    }
+
+    private fun beginUpdateDownload() {
+        if (forceUpdateInProgress) return
+        val update = forceUpdateInfo ?: return
+        pendingUpdateInstallFile?.takeIf { it.isFile && it.length() > 0L }?.let {
+            installUpdateApk(it)
+            return
+        }
+
+        forceUpdateInProgress = true
+        forceUpdateButton?.isEnabled = false
+        forceUpdateButton?.alpha = 0.7f
+        forceUpdateButton?.text = "Downloading…"
+        forceUpdateProgress?.apply {
+            progress = 0
+            isIndeterminate = false
+            visibility = View.VISIBLE
+        }
+        forceUpdateStatus?.apply {
+            text = "Starting download… 0%"
+            setTextColor(muted)
+            visibility = View.VISIBLE
+        }
+
+        AppUpdate.download(
+            this,
+            update,
+            onProgress = { percent ->
+                val bar = forceUpdateProgress ?: return@download
+                if (percent == null) {
+                    bar.isIndeterminate = true
+                    forceUpdateStatus?.text = "Downloading update…"
+                } else {
+                    bar.isIndeterminate = false
+                    bar.progress = percent
+                    forceUpdateStatus?.text = "Downloading update… $percent%"
+                }
+            },
+            onComplete = { file, error ->
+                forceUpdateInProgress = false
+                forceUpdateButton?.isEnabled = true
+                forceUpdateButton?.alpha = 1f
+                if (file != null) {
+                    pendingUpdateInstallFile = file
+                    forceUpdateStatus?.text = "Download complete. Opening installer…"
+                    forceUpdateStatus?.setTextColor(muted)
+                    forceUpdateButton?.text = "Update Now"
+                    installUpdateApk(file)
+                } else {
+                    forceUpdateProgress?.visibility = View.GONE
+                    forceUpdateStatus?.text = "Download failed: ${error ?: "Please try again."}"
+                    forceUpdateStatus?.setTextColor(Color.rgb(190, 35, 35))
+                    forceUpdateStatus?.visibility = View.VISIBLE
+                    forceUpdateButton?.text = "Retry"
+                }
+            }
+        )
+    }
+
+    private fun installUpdateApk(apkFile: File) {
+        if (!apkFile.isFile || apkFile.length() == 0L) {
+            pendingUpdateInstallFile = null
+            forceUpdateStatus?.text = "The downloaded update is missing. Tap Retry to download it again."
+            forceUpdateStatus?.setTextColor(Color.rgb(190, 35, 35))
+            forceUpdateStatus?.visibility = View.VISIBLE
+            forceUpdateButton?.text = "Retry"
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            pendingUpdateInstallFile = apkFile
+            waitingForInstallPermission = true
+            forceUpdateStatus?.text = "Allow Uniq to install updates in Android settings, then return here."
+            forceUpdateStatus?.setTextColor(muted)
+            forceUpdateStatus?.visibility = View.VISIBLE
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (_: Throwable) {
+                waitingForInstallPermission = false
+                forceUpdateStatus?.text = "Allow Uniq to install unknown apps in Android settings, then tap Update Now."
+            }
+            return
+        }
+
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+            val installerIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = android.content.ClipData.newUri(contentResolver, "Uniq update", uri)
+            }
+            startActivity(installerIntent)
+        } catch (error: Throwable) {
+            forceUpdateStatus?.text = "Could not open Android installer. Tap Retry to try again."
+            forceUpdateStatus?.setTextColor(Color.rgb(190, 35, 35))
+            forceUpdateStatus?.visibility = View.VISIBLE
+            forceUpdateButton?.text = "Retry"
+        }
     }
 
     private fun applySystemBars() {
@@ -4878,6 +5119,17 @@ class BrowserActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (waitingForInstallPermission) {
+            waitingForInstallPermission = false
+            val apkFile = pendingUpdateInstallFile
+            if (apkFile != null && (Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls())) {
+                installUpdateApk(apkFile)
+            } else if (apkFile != null) {
+                forceUpdateStatus?.text = "Allow Uniq to install unknown apps in Android settings, then tap Update Now."
+                forceUpdateStatus?.setTextColor(muted)
+                forceUpdateStatus?.visibility = View.VISIBLE
+            }
+        }
         if (!standaloneMode) sync?.start()
     }
 
@@ -5382,6 +5634,7 @@ class BrowserActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        if (forceUpdateOverlay != null) return
         if (accountPageView != null) {
             closeAccountPage()
             return
@@ -5420,6 +5673,12 @@ class BrowserActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            forceUpdateBackCallback?.let {
+                onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
+            }
+        }
+        forceUpdateBackCallback = null
         pendingFileChooser?.onReceiveValue(null)
         pendingFileChooser = null
         if (!standaloneMode) saveSession()

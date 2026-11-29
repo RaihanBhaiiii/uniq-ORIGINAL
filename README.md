@@ -29,6 +29,7 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Sync health shows only recorded facts: status, last synced, last upload, uploaded and downloaded size, device count, vault state, and the Gist link.
 - A recovery code wraps the sync passphrase under a 25-character code that is shown once, so a new device can unlock the vault without knowing the passphrase. Changing the passphrase discards the old code.
 - Uniq launcher icon: gradient tile with a white U, adaptive on Android 8+ and legacy PNGs on older devices.
+- Required app updates: each launch checks the Cloudflare Worker manifest using Semantic Versioning; an available newer version blocks the browser until its APK is downloaded and opened in Android's installer. Offline checks are ignored.
 - Open tabs and the active tab are saved on pause and restored on the next launch, so a restart does not lose your pages.
 - A native filtering engine compiled as JNI libraries for `arm64-v8a` and `armeabi-v7a`.
 - Bundled network filter lists and resource data for first-run use, plus a weekly update channel: rules are fetched over Wi-Fi from the project's Cloudflare Worker, checked against the SHA-256 in its manifest, refused if oversized or mismatched, and swapped into the native engine atomically. If anything about the update fails, the bundled rules stay in use.
@@ -36,6 +37,12 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Extra hardening on top of the filter lists: generic ad-slot and ad-frame hiding, a gesture-aware `window.open` guard that drops popups the page opens without a recent user tap, and scriptlets that run once per document.
 - GitHub Actions builds and signs a minified release APK, then publishes it as a private GitHub Release asset on main-branch pushes and manual runs. Pull-request runs do not publish APKs.
 - Release signing uses a persistent key stored in repository secrets, so a new APK installs over an older Uniq build; when the secrets are absent the workflow falls back to a throwaway per-run key and says so in the run summary and release notes.
+
+## Force updates
+
+The app reads `https://uniq-browser.tipuraihanff.workers.dev/` at startup. The Worker should return JSON with `latestVersion`, `releaseNotes`, and `downloadUrl`. For a release, increase both `versionName` and `versionCode` in `app/build.gradle.kts`, publish the APK, and update the Worker values. The APK URL must be publicly downloadable over HTTPS, point to this app, and use the same signing key as the installed app. Android will still ask the user to confirm APK installation and may ask them to allow Uniq to install apps.
+
+The current app version is `1.2.1` (`versionCode` 4), matching the current Worker version. Its `downloadUrl` is intentionally still a placeholder until the next APK is published.
 
 ## Build and test
 
