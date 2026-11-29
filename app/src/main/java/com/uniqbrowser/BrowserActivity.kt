@@ -51,7 +51,6 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
-import android.view.animation.OvershootInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
@@ -601,13 +600,14 @@ class BrowserActivity : Activity() {
                 pageArea.addView(buildHomePanel(), FrameLayout.LayoutParams(-1, -1))
                 address.setText("")
                 applyHomeChrome(true)
-                showToolbar()
+                revealChrome()
             }
         } else {
             detach(web)
             pageArea.addView(web, FrameLayout.LayoutParams(-1, -1))
             applyHomeChrome(false)
             syncAddress(tab.url)
+            revealChrome()
         }
         updateTabsButton()
     }
@@ -1003,11 +1003,16 @@ class BrowserActivity : Activity() {
         topBar.post {
             if (!::topBar.isInitialized) return@post
             topBarHeight = topBar.height
-            if (toolbarHidden) {
+            if (standaloneMode) {
                 pageArea.setPadding(0, 0, 0, 0)
-                pageArea.getChildAt(0)?.translationY = topBarHeight.toFloat()
-            } else {
-                pageArea.setPadding(0, topBarHeight, 0, 0)
+                return@post
+            }
+            // Settle the chrome only while no slide is running, otherwise this pending
+            // layout would fight the scroll animation.
+            if (!toolbarAnimating) {
+                pageArea.setPadding(0, if (toolbarHidden) 0 else topBarHeight, 0, 0)
+                pageArea.getChildAt(0)?.translationY = 0f
+                topBar.translationY = if (toolbarHidden) -topBarHeight.toFloat() else 0f
             }
         }
     }
@@ -1107,16 +1112,15 @@ class BrowserActivity : Activity() {
                         tab.title = Uri.parse(url).host ?: url
                         if (tabs.getOrNull(activeTab) === tab) {
                             syncAddress(url)
-                            // Chrome stays the way the user left it: following a link while
-                            // the bar was scrolled away must not bring it back. Only leaving
-                            // a page that forced immersive mode restores it.
-                            val wasImmersive = pageImmersive
+                            // A new document is a fresh page, so the bar comes back even
+                            // when the previous page had it scrolled away or a full-window
+                            // screen (account, fullscreen video) had cleared it.
                             pageImmersive = false
                             hideAccum = 0
                             // The new document starts at scroll offset 0; that reset is not
-                            // an upward scroll gesture, so it must not reveal the bar either.
+                            // an upward scroll gesture and must not be read as one.
                             ignoreTopReset = true
-                            if (wasImmersive) showToolbar()
+                            revealChrome()
                             this@BrowserActivity.progress.visibility = View.VISIBLE
                             this@BrowserActivity.progress.progress = 8
                             installPageRules(tab, url)
@@ -2584,7 +2588,7 @@ class BrowserActivity : Activity() {
         syncAddress(url)
         address.clearFocus()
         installPageRules(tab, url)
-        showToolbar()
+        revealChrome()
         progress.visibility = View.VISIBLE
         progress.progress = 0
         web.loadUrl(url)
@@ -2625,34 +2629,75 @@ class BrowserActivity : Activity() {
                 showToolbar()
                 return@setOnScrollChangeListener
             }
-            if (scrollY <= 0) {
+            scrollToolbar(scrollY - oldScrollY, atTop = scrollY <= 0)
+        }
+    }
+
+    // One Chrome-style rule for the WebView's own scrolling and for the nested scrollers
+    // reported by CHROME_SCRIPT: a short downward push slides the bar away, reaching the
+    // top or the first upward movement brings it straight back (no long upward flick
+    // needed). Deltas are in page pixels.
+    private fun scrollToolbar(delta: Int, atTop: Boolean) {
+        if (topBarHeight == 0 || toolbarAnimating || fullscreenHolder != null) return
+        if (pageImmersive || !::address.isInitialized || address.hasFocus()) return
+        val revealSlop = dp(4)
+        if (atTop) {
+            hideAccum = 0
+            showToolbar()
+            return
+        }
+        if (delta == 0) return
+        if (toolbarHidden) {
+            // Already collapsed: further downward scrolling keeps it away, and the first
+            // reverse scroll is enough to bring it back.
+            if (delta <= -revealSlop) {
                 hideAccum = 0
                 showToolbar()
-                return@setOnScrollChangeListener
             }
-            val delta = scrollY - oldScrollY
-            if (delta > 0) {
-                hideAccum = (hideAccum + delta).coerceAtMost(dp(48))
-                if (hideAccum >= dp(48) && scrollY > topBarHeight) hideToolbar()
-            } else if (delta < 0) {
-                hideAccum = (hideAccum + delta).coerceAtLeast(-dp(36))
-                if (hideAccum <= -dp(36)) showToolbar()
+            return
+        }
+        hideAccum = (hideAccum + delta).coerceIn(-dp(96), dp(96))
+        when {
+            hideAccum >= dp(20) -> hideToolbar()
+            hideAccum <= -revealSlop -> {
+                hideAccum = 0
+                showToolbar()
             }
         }
     }
 
     private fun showToolbar() = setToolbarHidden(false)
 
-    private fun applyToolbarDelta(delta: Int) {
-        if (topBarHeight == 0 || toolbarAnimating || fullscreenHolder != null) return
-        if (pageImmersive || !::address.isInitialized || address.hasFocus()) return
-        if (delta == 0) return
-        hideAccum = (hideAccum + delta).coerceIn(-dp(160), dp(160))
-        if (delta > 0 && hideAccum >= dp(48)) {
-            hideToolbar()
-        } else if (delta < 0 && hideAccum <= -dp(48)) {
-            showToolbar()
+    // Puts the browser chrome back on screen after a scroll, a new page, an incoming tab
+    // or a full-window screen (account page, fullscreen video) left it out of sight.
+    // Standalone installs and fullscreen video own their chrome and are left alone.
+    private fun revealChrome() {
+        if (!::topBar.isInitialized || standaloneMode || fullscreenHolder != null) return
+        hideAccum = 0
+        pageImmersive = false
+        if (topBar.visibility != View.VISIBLE) {
+            topBar.visibility = View.VISIBLE
+            topBar.translationY = 0f
         }
+        val page = pageArea.getChildAt(0)
+        if (toolbarHidden && page != null && !toolbarAnimating) {
+            setToolbarHidden(false)
+            return
+        }
+        if (toolbarHidden || toolbarAnimating || topBar.translationY != 0f) {
+            toolbarAnimator?.cancel()
+            toolbarAnimating = false
+            toolbarHidden = false
+            topBar.translationY = 0f
+            if (page != null) {
+                page.translationY = 0f
+                if (topBarHeight > 0) pageArea.setPadding(0, topBarHeight, 0, 0)
+            }
+        }
+    }
+
+    private fun applyToolbarDelta(delta: Int) {
+        scrollToolbar(delta, atTop = false)
     }
 
     private fun setPageImmersive(active: Boolean) {
@@ -2689,8 +2734,10 @@ class BrowserActivity : Activity() {
             topBar.translationY = -topBarHeight.toFloat()
         }
         toolbarAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = if (hidden) 240L else 340L
-            interpolator = if (hidden) DecelerateInterpolator(1.4f) else OvershootInterpolator(1.08f)
+            // Chrome's bar leaves quickly and returns a touch more gently, without
+            // bouncing past the edge of the screen.
+            duration = if (hidden) 180L else 200L
+            interpolator = DecelerateInterpolator(if (hidden) 1.6f else 1.1f)
             addUpdateListener { animator ->
                 val t = animator.animatedFraction
                 if (hidden) {
@@ -6245,11 +6292,9 @@ class BrowserActivity : Activity() {
             return
         }
         addTab(incognito = incognito)
-        val tab = tabs[activeTab]
-        tab.url = url
-        tab.title = Uri.parse(url).host ?: url
-        renderActiveTab()
-        showToolbar()
+        // navigate() brings the toolbar back, so a link opened from another app, a popup
+        // or another device never lands on a page whose bar is still scrolled away.
+        navigate(url)
     }
 
     // Play Store pages open in the Play Store app, like Chrome's "open in app" handoff.
