@@ -661,7 +661,6 @@ class BrowserActivity : Activity() {
             topMargin = dp(14)
         })
 
-        animateHomeIn(column)
         scroll.addView(column)
         return scroll
     }
@@ -2787,23 +2786,6 @@ class BrowserActivity : Activity() {
             .setDuration(220)
             .setInterpolator(DecelerateInterpolator())
             .start()
-    }
-
-    private fun animateHomeIn(column: LinearLayout) {
-        column.post {
-            for (index in 0 until column.childCount) {
-                val child = column.getChildAt(index)
-                child.alpha = 0f
-                child.translationY = dp(16).toFloat()
-                child.animate()
-                    .alpha(1f)
-                    .translationY(0f)
-                    .setStartDelay((index * 40).toLong())
-                    .setDuration(240)
-                    .setInterpolator(DecelerateInterpolator())
-                    .start()
-            }
-        }
     }
 
     private fun showTabSwitcher() {
