@@ -569,9 +569,8 @@ class BrowserActivity : Activity() {
         blockerError = false
         thread(name = "brave-filter-init") {
             try {
-                val filters = assets.open("filters.txt").bufferedReader(Charsets.UTF_8).use { it.readText() }
-                val resources = assets.open("brave-resources.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
-                val ready = NativeAdBlocker.nativeInit(filters, resources)
+                val rules = FilterUpdater.load(applicationContext, prefs)
+                val ready = NativeAdBlocker.nativeInit(rules.text, rules.resources)
                 runOnUiThread {
                     if (!ready) {
                         onBlockerFailed()
@@ -582,6 +581,7 @@ class BrowserActivity : Activity() {
                     address.isEnabled = true
                     pendingUrl?.let { url -> pendingUrl = null; navigate(url) }
                     renderActiveTab()
+                    maybeCheckFilterUpdates()
                 }
             } catch (_: Throwable) {
                 runOnUiThread { onBlockerFailed() }
@@ -3426,6 +3426,11 @@ class BrowserActivity : Activity() {
                 dismissSidebar(overlay, panel)
                 startBlocker()
             })
+        } else {
+            body.addView(settingsRow("Filter rules", filterRulesSummary()) {
+                dismissSidebar(overlay, panel)
+                showFilterRulesPanel()
+            })
         }
 
         val desktopRow = LinearLayout(this).apply {
@@ -6253,6 +6258,13 @@ class BrowserActivity : Activity() {
                 setPadding(dp(4), dp(10), dp(4), 0)
             })
         }
+        body.addView(settingsRow(
+            "Sync health & recovery",
+            if (manager.recoveryConfigured()) "Recovery code set" else "No recovery code yet"
+        ) {
+            hideOverlay(overlay)
+            showSyncHealthPanel()
+        })
         body.addView(settingsRow("Turn off sync", "Keeps local data in this profile") {
             hideOverlay(overlay)
             confirmSignOut()
@@ -6305,6 +6317,278 @@ class BrowserActivity : Activity() {
                 } else {
                     Toast.makeText(this, "Passwords will sync encrypted", Toast.LENGTH_SHORT).show()
                 }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------- filter rules
+
+    private fun filterRulesSummary(): String {
+        val version = FilterUpdater.installedVersion(prefs)
+        val appliedAt = FilterUpdater.installedAt(prefs)
+        return if (version > 0 && appliedAt > 0L) {
+            "Version $version \u00b7 updated " + relativeTime(appliedAt)
+        } else if (version > 0) {
+            "Downloaded version $version"
+        } else {
+            "Bundled with this build"
+        }
+    }
+
+    // Called after the engine is ready, so a swap can never race the startup load.
+    private fun maybeCheckFilterUpdates() {
+        if (!FilterUpdater.dueForCheck(prefs)) return
+        if (!FilterUpdater.onUnmeteredNetwork(this)) return
+        thread(name = "uniq-filter-update") {
+            val outcome = FilterUpdater.check(applicationContext, prefs, force = false)
+            if (!outcome.applied) return@thread
+            runOnUiThread {
+                Toast.makeText(this@BrowserActivity, outcome.message, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun showFilterRulesPanel() {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        column.addView(TextView(this).apply {
+            text = filterRulesSummary()
+            textSize = 14f
+            setTextColor(fg)
+        })
+        column.addView(TextView(this).apply {
+            text = "Rules are checked weekly over Wi-Fi and must match the SHA-256 hash in the " +
+                "manifest before they replace the bundled copy, so a failed or partial download " +
+                "never leaves the browser without a blocker."
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(8), 0, 0)
+        })
+        val checkedAt = FilterUpdater.lastCheckedAt(prefs)
+        if (checkedAt > 0L) {
+            column.addView(TextView(this).apply {
+                text = "Last checked " + relativeTime(checkedAt)
+                textSize = 12f
+                setTextColor(muted)
+                setPadding(0, dp(8), 0, 0)
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Filter rules")
+            .setView(column)
+            .setPositiveButton("Check now") { _, _ -> checkFilterUpdatesNow() }
+            .setNegativeButton("Use bundled") { _, _ -> restoreBundledRules() }
+            .setNeutralButton("Close", null)
+            .show()
+    }
+
+    private fun checkFilterUpdatesNow() {
+        Toast.makeText(this, "Checking filter rules\u2026", Toast.LENGTH_SHORT).show()
+        thread(name = "uniq-filter-update") {
+            val outcome = FilterUpdater.check(applicationContext, prefs, force = true)
+            runOnUiThread {
+                Toast.makeText(this@BrowserActivity, outcome.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun restoreBundledRules() {
+        val outcome = FilterUpdater.resetToBundled(applicationContext, prefs)
+        Toast.makeText(this, outcome.message, Toast.LENGTH_LONG).show()
+    }
+
+    // ---------------------------------------------------- sync health + recovery
+
+    private fun showSyncHealthPanel() {
+        val manager = sync ?: return
+        if (!manager.isSignedIn()) {
+            showSignInIntro()
+            return
+        }
+        val health = manager.health()
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(10))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Sync health"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(
+            glyphButton("\u2715") { hideOverlay(overlay) },
+            LinearLayout.LayoutParams(dp(40), dp(40))
+        )
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(settingsRow("Status", health.status + "  \u00b7  " + manager.lastSyncedLabel()) {})
+        body.addView(settingsRow(
+            "Last upload",
+            if (health.lastPushAt > 0L) relativeTime(health.lastPushAt) else "Nothing uploaded yet"
+        ) {
+            manager.syncNow()
+            Toast.makeText(this, "Sync started", Toast.LENGTH_SHORT).show()
+        })
+        body.addView(settingsRow(
+            "Uploaded size",
+            if (health.payloadBytes > 0) sizeLabel(health.payloadBytes) else "Unknown"
+        ) {})
+        body.addView(settingsRow(
+            "Downloaded size",
+            if (health.remoteBytes > 0) sizeLabel(health.remoteBytes) else "Unknown"
+        ) {})
+        body.addView(settingsRow(
+            "Devices",
+            health.devices.toString() + if (health.devices == 1) " device" else " devices"
+        ) {})
+        body.addView(settingsRow(
+            "Passwords vault",
+            when {
+                health.vaultUnlocked -> "Unlocked on this device"
+                health.remoteVault -> "Locked, encrypted copy on the account"
+                else -> "Not set up"
+            }
+        ) {})
+        body.addView(settingsRow(
+            "Recovery code",
+            if (health.recovery) "Set: unlocks the vault on a new device" else "Not set"
+        ) {
+            hideOverlay(overlay)
+            showRecoveryDialog()
+        })
+        if (health.gistUrl.isNotBlank()) {
+            body.addView(settingsRow("Sync file", "Open the private gist on GitHub") {
+                hideOverlay(overlay)
+                openInNewTab(health.gistUrl)
+            })
+        }
+        if (health.error.isNotBlank()) {
+            body.addView(TextView(this).apply {
+                text = health.error
+                textSize = 12f
+                setTextColor(Color.rgb(217, 48, 37))
+                setPadding(dp(4), dp(12), dp(4), 0)
+            })
+        }
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        scroll.addView(body)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        showOverlay(overlay)
+    }
+
+    private fun sizeLabel(bytes: Int): String =
+        android.text.format.Formatter.formatShortFileSize(this, bytes.toLong())
+
+    private fun showRecoveryDialog() {
+        val manager = sync ?: return
+        val message = if (manager.recoveryConfigured()) {
+            "A recovery code is set for this account. You can replace it, or unlock this device " +
+                "with a code you saved earlier."
+        } else {
+            "A recovery code unlocks the passwords vault on a new device when you no longer " +
+                "remember the passphrase. Uniq shows it once; save it somewhere safe."
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Recovery code")
+            .setMessage(message)
+            .setPositiveButton(if (manager.recoveryConfigured()) "Replace" else "Create") { _, _ ->
+                createRecoveryCodeNow()
+            }
+            .setNeutralButton("Use a code") { _, _ -> showUseRecoveryCodeDialog() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun createRecoveryCodeNow() {
+        val manager = sync ?: return
+        if (!manager.hasVaultPassphrase()) {
+            AlertDialog.Builder(this)
+                .setTitle("Unlock the vault first")
+                .setMessage(
+                    "The recovery code wraps your sync passphrase, so the vault has to be " +
+                        "unlocked on this device before a code can be made."
+                )
+                .setPositiveButton("Enter passphrase") { _, _ -> showPassphraseDialog() }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+        val code = manager.createRecoveryCode()
+        if (code.isBlank()) {
+            Toast.makeText(this, "The recovery code could not be created", Toast.LENGTH_LONG).show()
+            return
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        column.addView(TextView(this).apply {
+            text = code
+            textSize = 18f
+            setTextColor(fg)
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            letterSpacing = 0.12f
+        })
+        column.addView(TextView(this).apply {
+            text = "This is shown once. Anyone with this code and access to your sync account " +
+                "can unlock the passwords vault, so keep it out of screenshots and chats."
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(10), 0, 0)
+        })
+        AlertDialog.Builder(this)
+            .setTitle("Your recovery code")
+            .setView(column)
+            .setPositiveButton("Copy") { _, _ -> copyToClipboard("Recovery code", code) }
+            .setNegativeButton("Done", null)
+            .show()
+    }
+
+    private fun showUseRecoveryCodeDialog() {
+        val manager = sync ?: return
+        val input = EditText(this).apply {
+            hint = "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"
+            setHintTextColor(muted)
+            setTextColor(fg)
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        column.addView(input, LinearLayout.LayoutParams(-1, -2))
+        column.addView(TextView(this).apply {
+            text = "The code is not sent anywhere: it only unwraps the passphrase already stored " +
+                "with your sync account."
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(8), 0, 0)
+        })
+        AlertDialog.Builder(this)
+            .setTitle("Use a recovery code")
+            .setView(column)
+            .setPositiveButton("Unlock") { _, _ ->
+                val ok = manager.adoptRecoveryCode(input.text.toString())
+                Toast.makeText(
+                    this,
+                    if (ok) "Vault unlocked" else "That code does not match this account",
+                    Toast.LENGTH_LONG
+                ).show()
             }
             .setNegativeButton("Cancel", null)
             .show()

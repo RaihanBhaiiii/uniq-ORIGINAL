@@ -24,10 +24,13 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Sync categories with tombstones: Bookmarks, History (latest 1,000), Open Tabs, Passwords & Autofill, and Settings, merged by id and `updatedAt` so deletions propagate. Pushes are debounced by 3 seconds; pulls happen at startup, on window focus, and every 45 seconds.
 - Zero-knowledge password sync: a Sync Passphrase derives an AES-256-GCM key (PBKDF2-HMAC-SHA256) on the device, so only ciphertext reaches the Gist. The passphrase is never stored or uploaded.
 - Tabs from other devices lists open tabs per synced device, and Send to your devices (long-press the address bar) delivers a tab that opens on the target device.
+- The Devices screen lists this device and every other synced one with its platform, last-seen time and open tabs. Each entry can be removed: that writes a tombstone, pushes it, drops tabs queued for that device, and makes the removed device sign itself out on its next pull. Devices that stop syncing for 30 days drop off the list on their own.
+- Sync health shows only recorded facts: status, last synced, last upload, uploaded and downloaded size, device count, vault state, and the Gist link.
+- A recovery code wraps the sync passphrase under a 25-character code that is shown once, so a new device can unlock the vault without knowing the passphrase. Changing the passphrase discards the old code.
 - Uniq launcher icon: gradient tile with a white U, adaptive on Android 8+ and legacy PNGs on older devices.
 - Open tabs and the active tab are saved on pause and restored on the next launch, so a restart does not lose your pages.
 - A native filtering engine compiled as JNI libraries for `arm64-v8a` and `armeabi-v7a`.
-- Bundled network filter lists and resource data for first-run use.
+- Bundled network filter lists and resource data for first-run use, plus a weekly update channel: rules are fetched over Wi-Fi from the project's Cloudflare Worker, checked against the SHA-256 in its manifest, refused if oversized or mismatched, and swapped into the native engine atomically. If anything about the update fails, the bundled rules stay in use.
 - Request interception with domain-specific cosmetic CSS and scriptlet injection, plus an after-load pass on every main-frame navigation, so rules follow in-site link navigation to new hosts.
 - Extra hardening on top of the filter lists: generic ad-slot and ad-frame hiding, a gesture-aware `window.open` guard that drops popups the page opens without a recent user tap, and scriptlets that run once per document.
 - GitHub Actions builds and signs a minified release APK, then publishes it as a private GitHub Release asset on main-branch pushes and manual runs. Pull-request runs do not publish APKs.
@@ -85,8 +88,9 @@ Data written to the Gist:
 - `sharedTabs` for Send to your devices
 - `settings` with theme, homepage, search engine, ad blocking, custom flags
 - `encryptedVault`, Base64 of salt + IV + AES-GCM ciphertext of `{ passwords, autofill }`
+- `recoveryWrap`, the passphrase encrypted under the account's recovery code (empty when no code is set)
 
-Passwords are only uploaded after a Sync Passphrase is set, and the app cannot recover that passphrase. Bookmarks, history, and open tabs are stored in the private Gist as plain JSON, which is why the Gist is secret and account-scoped.
+Passwords are only uploaded after a Sync Passphrase is set. The passphrase itself is never uploaded in the clear: a recovery code created in Sync health wraps it under a code only the user holds, and without either the vault cannot be read. Bookmarks, history, and open tabs are stored in the private Gist as plain JSON, which is why the Gist is secret and account-scoped.
 
 ## What is still missing
 

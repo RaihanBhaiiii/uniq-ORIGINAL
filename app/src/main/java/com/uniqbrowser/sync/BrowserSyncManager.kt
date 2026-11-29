@@ -32,6 +32,21 @@ data class RemoteDevice(
 
 data class ReceivedTab(val url: String, val title: String, val from: String)
 
+// What the sync health screen shows: only facts the app actually recorded, no estimates.
+data class SyncHealth(
+    val status: String,
+    val lastSyncedAt: Long,
+    val lastPushAt: Long,
+    val payloadBytes: Int,
+    val remoteBytes: Int,
+    val devices: Int,
+    val gistUrl: String,
+    val recovery: Boolean,
+    val vaultUnlocked: Boolean,
+    val remoteVault: Boolean,
+    val error: String
+)
+
 // Drives GitHub sync for the active profile: OAuth sign-in, the private gist,
 // merge/tombstone resolution, debounced pushes and the 45-second pull cycle. All network
 // calls run on background threads in the app process, never inside the WebView.
@@ -180,6 +195,73 @@ class BrowserSyncManager(
         publish()
     }
 
+    // --------------------------------------------------------- health + recovery
+
+    fun recoveryConfigured(): Boolean = prefs.getString(KEY_RECOVERY, "").orEmpty().isNotBlank()
+
+    /**
+     * Wraps the currently unlocked passphrase under a fresh recovery code and shares the wrapper
+     * with the account. Returns the code to show once, or an empty string when the vault is
+     * locked and there is therefore no passphrase to wrap.
+     */
+    fun createRecoveryCode(): String {
+        val passphrase = vaultPassphrase ?: return ""
+        val code = newRecoveryCode()
+        val wrapped = SyncCrypto.encrypt(passphrase, code) ?: return ""
+        if (wrapped.isBlank()) return ""
+        prefs.edit().putString(KEY_RECOVERY, wrapped).apply()
+        schedulePush()
+        publish()
+        return code
+    }
+
+    /** True when the code opened the wrapped passphrase and the vault is usable again. */
+    fun adoptRecoveryCode(code: String): Boolean {
+        val wrapped = prefs.getString(KEY_RECOVERY, "").orEmpty().ifBlank {
+            parseObject(prefs.getString(KEY_REMOTE_SNAPSHOT, null))
+                ?.optString("recoveryWrap").orEmpty()
+        }
+        if (wrapped.isBlank()) return false
+        val passphrase = SyncCrypto.decrypt(wrapped, normalizeRecoveryCode(code)) ?: return false
+        vaultPassphrase = passphrase
+        prefs.edit()
+            .putString(KEY_RECOVERY, wrapped)
+            .putBoolean(categoryKey(CAT_PASSWORDS), true)
+            .apply()
+        publish()
+        pullNow()
+        return true
+    }
+
+    // Crockford-style alphabet without 0/O and 1/I/L, so a code read off paper is unambiguous.
+    private fun newRecoveryCode(): String {
+        val alphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+        val random = SecureRandom()
+        val chars = CharArray(RECOVERY_CHARS)
+        for (index in chars.indices) chars[index] = alphabet[random.nextInt(alphabet.length)]
+        return String(chars).chunked(5).joinToString("-")
+    }
+
+    private fun normalizeRecoveryCode(raw: String): String =
+        raw.uppercase(Locale.ROOT)
+            .filter { it.isLetterOrDigit() }
+            .chunked(5)
+            .joinToString("-")
+
+    fun health(): SyncHealth = SyncHealth(
+        status = stateText(),
+        lastSyncedAt = prefs.getLong(KEY_LAST_SYNCED, 0L),
+        lastPushAt = prefs.getLong(KEY_LAST_PUSH_AT, 0L),
+        payloadBytes = prefs.getInt(KEY_PAYLOAD_BYTES, 0),
+        remoteBytes = prefs.getInt(KEY_REMOTE_BYTES, 0),
+        devices = otherDevices().size + 1,
+        gistUrl = gistUrl(),
+        recovery = recoveryConfigured(),
+        vaultUnlocked = hasVaultPassphrase(),
+        remoteVault = hasRemoteVault(),
+        error = errorText
+    )
+
     // A wrong passphrase is detected by trying to decrypt the vault already on the account.
     fun setPassphrase(passphrase: String, callback: (String?) -> Unit) {
         if (passphrase.length < 6) {
@@ -192,7 +274,12 @@ class BrowserSyncManager(
             return
         }
         vaultPassphrase = passphrase
-        prefs.edit().putBoolean(categoryKey(CAT_PASSWORDS), true).apply()
+        // A recovery code wraps the passphrase it was made for, so a new passphrase makes the
+        // old code useless. Drop it rather than leave a wrapper that cannot be opened.
+        prefs.edit()
+            .putBoolean(categoryKey(CAT_PASSWORDS), true)
+            .remove(KEY_RECOVERY)
+            .apply()
         publish()
         schedulePush()
         callback(null)
@@ -463,7 +550,10 @@ class BrowserSyncManager(
                 val gist = GitHubClient.getGist(token, gistId)
                 val remote = if (gist.content.isBlank()) JSONObject() else JSONObject(gist.content)
                 val received = mergeRemote(remote)
-                prefs.edit().putLong(KEY_LAST_SYNCED, System.currentTimeMillis()).apply()
+                prefs.edit()
+                    .putLong(KEY_LAST_SYNCED, System.currentTimeMillis())
+                    .putInt(KEY_REMOTE_BYTES, gist.content.toByteArray(Charsets.UTF_8).size)
+                    .apply()
                 busy = false
                 main.post {
                     listener.onSyncStateChanged()
@@ -516,10 +606,14 @@ class BrowserSyncManager(
         publish()
         thread(name = "uniq-sync-push") {
             try {
-                val payload = buildPayload()
-                GitHubClient.updateGist(token, gistId, payload.toString())
+                val payload = buildPayload().toString()
+                GitHubClient.updateGist(token, gistId, payload)
                 lastPushedAt = System.currentTimeMillis()
-                prefs.edit().putLong(KEY_LAST_SYNCED, lastPushedAt).apply()
+                prefs.edit()
+                    .putLong(KEY_LAST_SYNCED, lastPushedAt)
+                    .putLong(KEY_LAST_PUSH_AT, lastPushedAt)
+                    .putInt(KEY_PAYLOAD_BYTES, payload.toByteArray(Charsets.UTF_8).size)
+                    .apply()
                 busy = false
                 publish()
             } catch (t: Throwable) {
@@ -584,6 +678,9 @@ class BrowserSyncManager(
             else remote?.optJSONObject("settings") ?: JSONObject()
         )
         payload.put("encryptedVault", vaultForPush(remote))
+        // The passphrase wrapped under the account's recovery code, so a device that still has
+        // the code can unlock the vault without ever knowing the passphrase.
+        payload.put("recoveryWrap", prefs.getString(KEY_RECOVERY, "").orEmpty())
         return payload
     }
 
@@ -777,6 +874,15 @@ class BrowserSyncManager(
     // ----------------------------------------------------------- merging pull
 
     private fun mergeRemote(remote: JSONObject): List<ReceivedTab> {
+        // The recovery wrapper is ciphertext under a code only the user holds, so keeping the
+        // account's copy lets a new device offer "unlock with recovery code" before it has
+        // ever seen the passphrase.
+        val recoveryWrap = remote.optString("recoveryWrap")
+        if (recoveryWrap.isNotBlank() &&
+            prefs.getString(KEY_RECOVERY, "").orEmpty().isBlank()
+        ) {
+            prefs.edit().putString(KEY_RECOVERY, recoveryWrap).apply()
+        }
         if (categoryEnabled(CAT_BOOKMARKS)) mergeBookmarks(remote.optJSONArray("bookmarks"))
         if (categoryEnabled(CAT_HISTORY)) mergeHistory(remote.optJSONArray("history"))
         mergeDevices(remote.optJSONObject("devices"))
@@ -1228,6 +1334,11 @@ class BrowserSyncManager(
         private const val KEY_LAST_SYNCED = "sync_last_at"
         private const val KEY_SETTINGS_AT = "sync_settings_at"
         private const val KEY_DEVICE_ID = "sync_device_id"
+        private const val KEY_RECOVERY = "sync_recovery_wrap"
+        private const val KEY_LAST_PUSH_AT = "sync_last_push_at"
+        private const val KEY_PAYLOAD_BYTES = "sync_payload_bytes"
+        private const val KEY_REMOTE_BYTES = "sync_remote_bytes"
+        private const val RECOVERY_CHARS = 25
         private const val KEY_SIGNED_IN_AT = "sync_signed_in_at"
         private const val STALE_DEVICE_MS = 30L * 24L * 60L * 60L * 1000L
         private const val REMOVED_DEVICE_MS = 90L * 24L * 60L * 60L * 1000L
