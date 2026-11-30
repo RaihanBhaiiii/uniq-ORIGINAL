@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="updates" path="updates/" />
+    <!-- Downloads are written to the public Downloads folder, never to app storage, so a
+         finished file survives an uninstall. This path is only used to share it on
+         Android 9 and older, where the file has no content:// URI yet. -->
+    <external-path name="public_downloads" path="Download/" />
 </paths>

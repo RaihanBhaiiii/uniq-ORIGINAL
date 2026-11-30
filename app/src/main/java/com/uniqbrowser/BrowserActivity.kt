@@ -163,7 +163,10 @@ class BrowserActivity : Activity() {
         val status: Int,
         val progress: Int,
         val mimeType: String?,
-        val localUri: Uri?
+        val localUri: Uri?,
+        val kind: String = "system",
+        val size: Long = -1L,
+        val url: String = ""
     )
 
     private data class UserScript(
@@ -250,6 +253,25 @@ class BrowserActivity : Activity() {
     private var fullscreenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var playbackActive = false
 
+    // Reader mode, translation, downloads and the app lock keep their own lightweight
+    // state so the browser itself stays the same screen it was.
+    private var readerTheme = ReaderMode.THEME_LIGHT
+    private var readerTextSize = 18
+    private var readerOverlay: View? = null
+    private val translationOfferedFor = mutableSetOf<String>()
+    private var pendingTranslateTarget = "en"
+    private var translateOfferBar: View? = null
+    private val customDownloadQueue = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "uniq-folder-download").apply { isDaemon = true }
+    }
+    private var downloadSort = "newest"
+    private var appLockEnabled = false
+    private var lockPasswords = false
+    private var appLocked = false
+    private var authenticating = false
+    private var lockOverlay: View? = null
+    private var pendingUnlockAction: (() -> Unit)? = null
+
     private var userScripts = mutableListOf<UserScript>()
     private var pendingSitePermission: (() -> Unit)? = null
     private var loginPromptVisible = false
@@ -331,6 +353,7 @@ class BrowserActivity : Activity() {
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
         )
         buildBrowserUi()
+        DownloadCenter.init(applicationContext)
         sync = BrowserSyncManager(applicationContext, prefs, createSyncListener())
         renderAvatar()
         sync?.avatarUrl()?.takeIf { it.isNotBlank() }?.let { loadAvatar(it) }
@@ -364,6 +387,7 @@ class BrowserActivity : Activity() {
         if (!standaloneMode) sync?.start()
         if (isOAuthCallback && initialIntent != null) handleGitHubOAuthCallback(initialIntent)
         checkForRequiredUpdate()
+        maybeShowLockScreen()
     }
 
     private fun checkForRequiredUpdate() {
@@ -945,12 +969,18 @@ class BrowserActivity : Activity() {
         }
         column.addView(buildWordmark(), LinearLayout.LayoutParams(-1, -2))
         column.addView(buildHomeSearchBar(), LinearLayout.LayoutParams(-1, dp(56)))
-        column.addView(buildMostVisitedCard(), LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = dp(18)
-        })
-        column.addView(buildDiscoverFeed(), LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = dp(14)
-        })
+        // The new tab page is configurable: shortcuts, news, trending and downloads can
+        // each be turned off from the New tab page settings.
+        if (prefs.getBoolean(KEY_NTP_SHORTCUTS, true)) {
+            column.addView(buildMostVisitedCard(), LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(18)
+            })
+        }
+        if (prefs.getBoolean(KEY_NTP_NEWS, true)) {
+            column.addView(buildDiscoverFeed(), LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(14)
+            })
+        }
 
         if (!blockerReady) {
             column.addView(buildBlockerNotice(), LinearLayout.LayoutParams(-1, -2).apply {
@@ -958,9 +988,11 @@ class BrowserActivity : Activity() {
             })
         }
 
-        column.addView(buildHomeDownloadsCard(), LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = dp(14)
-        })
+        if (prefs.getBoolean(KEY_NTP_DOWNLOADS, true)) {
+            column.addView(buildHomeDownloadsCard(), LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(14)
+            })
+        }
 
         scroll.addView(column)
         return scroll
@@ -1041,6 +1073,710 @@ class BrowserActivity : Activity() {
         scroller.addView(strip)
         card.addView(scroller, LinearLayout.LayoutParams(-1, -2))
         return card
+    }
+
+    // ------------------------------------------------- reader mode and translation
+
+    private fun enterReaderMode() {
+        val web = tabs.getOrNull(activeTab)?.webView
+        if (web == null) {
+            Toast.makeText(this, "Open an article first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        web.evaluateJavascript(ReaderMode.EXTRACT_SCRIPT, null)
+        Toast.makeText(this, "Preparing reader view\u2026", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showReaderOverlay(article: OfflineArticle) {
+        readerOverlay?.let { if (it.parent != null) root.removeView(it) }
+        val saved = ReaderMode.isSaved(prefs, article.url)
+        val overlay = FrameLayout(this).apply { setBackgroundColor(readerBackground()) }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(14))
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Reader mode"
+            textSize = 12f
+            setTextColor(muted)
+            letterSpacing = 0.06f
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(TextView(this).apply {
+            text = "A-"
+            textSize = 15f
+            setTextColor(readerForeground())
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            isClickable = true
+            setOnClickListener {
+                readerTextSize = (readerTextSize - 2).coerceIn(12, 30)
+                prefs.edit().putInt(ReaderMode.KEY_SIZE, readerTextSize).apply()
+                showReaderOverlay(article)
+            }
+        })
+        header.addView(TextView(this).apply {
+            text = "A+"
+            textSize = 15f
+            setTextColor(readerForeground())
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            isClickable = true
+            setOnClickListener {
+                readerTextSize = (readerTextSize + 2).coerceIn(12, 30)
+                prefs.edit().putInt(ReaderMode.KEY_SIZE, readerTextSize).apply()
+                showReaderOverlay(article)
+            }
+        })
+        header.addView(TextView(this).apply {
+            text = when (readerTheme) {
+                ReaderMode.THEME_SEPIA -> "Sepia"
+                ReaderMode.THEME_DARK -> "Dark"
+                else -> "Light"
+            }
+            textSize = 12f
+            setTextColor(accent)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            isClickable = true
+            setOnClickListener {
+                readerTheme = when (readerTheme) {
+                    ReaderMode.THEME_LIGHT -> ReaderMode.THEME_SEPIA
+                    ReaderMode.THEME_SEPIA -> ReaderMode.THEME_DARK
+                    else -> ReaderMode.THEME_LIGHT
+                }
+                prefs.edit().putInt(ReaderMode.KEY_THEME, readerTheme).apply()
+                showReaderOverlay(article)
+            }
+        })
+        header.addView(glyphButton("\u2715") {
+            readerOverlay?.let { if (it.parent != null) root.removeView(it) }
+            readerOverlay = null
+        }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        column.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        val scroll = ScrollView(this).apply { setBackgroundColor(readerBackground()) }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, dp(30))
+        }
+        body.addView(TextView(this).apply {
+            text = article.title
+            textSize = (readerTextSize + 7).toFloat()
+            setTextColor(readerForeground())
+            typeface = Typeface.create("serif", Typeface.BOLD)
+            setLineSpacing(dp(4).toFloat(), 1f)
+        }, LinearLayout.LayoutParams(-1, -2))
+        body.addView(TextView(this).apply {
+            text = listOf(article.site, "${article.minutes} min read")
+                .filter { it.isNotBlank() }
+                .joinToString(" \u00b7 ")
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(8), 0, dp(16))
+        }, LinearLayout.LayoutParams(-1, -2))
+        article.text.split(Regex("\n{2,}"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .forEach { paragraph ->
+                body.addView(TextView(this).apply {
+                    text = paragraph
+                    textSize = readerTextSize.toFloat()
+                    setTextColor(readerForeground())
+                    setLineSpacing(dp(7).toFloat(), 1f)
+                    setPadding(0, 0, 0, dp(14))
+                }, LinearLayout.LayoutParams(-1, -2))
+            }
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        footer.addView(TextView(this).apply {
+            text = if (saved) "Remove offline copy" else "Save for offline reading"
+            textSize = 13f
+            setTextColor(accent)
+            typeface = Typeface.DEFAULT_BOLD
+            isClickable = true
+            setOnClickListener {
+                if (ReaderMode.isSaved(prefs, article.url)) {
+                    ReaderMode.remove(prefs, article.url)
+                    Toast.makeText(this, "Offline copy removed", Toast.LENGTH_SHORT).show()
+                } else {
+                    ReaderMode.save(prefs, article)
+                    Toast.makeText(this, "Saved for offline reading", Toast.LENGTH_SHORT).show()
+                }
+                showReaderOverlay(article)
+            }
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        if (article.url.startsWith("http")) {
+            footer.addView(TextView(this).apply {
+                text = "Open original"
+                textSize = 13f
+                setTextColor(accent)
+                setPadding(dp(12), dp(4), dp(4), dp(4))
+                isClickable = true
+                setOnClickListener {
+                    readerOverlay?.let { if (it.parent != null) root.removeView(it) }
+                    readerOverlay = null
+                    navigate(article.url)
+                }
+            })
+        }
+        body.addView(footer, LinearLayout.LayoutParams(-1, -2))
+        scroll.addView(body)
+        column.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        overlay.addView(column, FrameLayout.LayoutParams(-1, -1))
+        readerOverlay = overlay
+        root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun readerBackground(): Int = when (readerTheme) {
+        ReaderMode.THEME_SEPIA -> Color.rgb(250, 240, 219)
+        ReaderMode.THEME_DARK -> Color.rgb(24, 25, 27)
+        else -> if (darkMode) Color.rgb(18, 19, 22) else Color.WHITE
+    }
+
+    private fun readerForeground(): Int = when (readerTheme) {
+        ReaderMode.THEME_SEPIA -> Color.rgb(58, 47, 32)
+        ReaderMode.THEME_DARK -> Color.rgb(226, 228, 232)
+        else -> if (darkMode) Color.rgb(224, 226, 230) else Color.rgb(28, 30, 34)
+    }
+
+    private fun showOfflineArticlesPanel() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Offline reading"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val entries = ReaderMode.load(prefs)
+        if (entries.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "Open an article, choose Reader mode, and save it to read without a connection."
+                textSize = 14f
+                setTextColor(muted)
+                setPadding(dp(4), dp(12), dp(4), 0)
+            })
+        }
+        entries.forEach { article ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = rounded(surface, dp(14))
+                isClickable = true
+                setOnClickListener {
+                    hideOverlay(overlay)
+                    showReaderOverlay(article)
+                }
+                setOnLongClickListener {
+                    AlertDialog.Builder(this@BrowserActivity)
+                        .setTitle("Remove offline copy?")
+                        .setPositiveButton("Remove") { _, _ ->
+                            ReaderMode.remove(prefs, article.url)
+                            hideOverlay(overlay)
+                            showOfflineArticlesPanel()
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                    true
+                }
+            }
+            row.addView(TextView(this).apply {
+                text = article.title
+                textSize = 15f
+                setTextColor(fg)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            row.addView(TextView(this).apply {
+                text = listOf(article.site, "${article.minutes} min read")
+                    .filter { it.isNotBlank() }
+                    .joinToString(" \u00b7 ")
+                textSize = 12f
+                setTextColor(muted)
+                setPadding(0, dp(3), 0, 0)
+            })
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        }
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        scroll.addView(list)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        showOverlay(overlay)
+    }
+
+    private fun offerTranslation(web: WebView?) {
+        if (web == null) {
+            Toast.makeText(this, "Open a page first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = PageTranslation.languages.map { it.label }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Translate page")
+            .setMessage(
+                "The visible text of this page is sent to Google Translate, an external service, " +
+                    "to translate it. No other data leaves the device."
+            )
+            .setItems(labels) { _, which ->
+                val language = PageTranslation.languages[which]
+                pendingTranslateTarget = language.code
+                web.evaluateJavascript(PageTranslation.COLLECT_SCRIPT, null)
+                Toast.makeText(
+                    this,
+                    "Translating to ${language.label}\u2026",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun translateCollected(texts: List<String>) {
+        val target = pendingTranslateTarget
+        thread(name = "uniq-translate") {
+            val translated = try {
+                PageTranslation.translate(texts, target)
+            } catch (_: Throwable) {
+                texts
+            }
+            runOnUiThread {
+                if (isFinishing) return@runOnUiThread
+                val web = tabs.getOrNull(activeTab)?.webView
+                if (web == null) {
+                    Toast.makeText(this, "Could not translate this page", Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
+                web.evaluateJavascript(PageTranslation.replaceScript(translated), null)
+                Toast.makeText(
+                    this,
+                    "Translated to ${PageTranslation.label(target)} by Google Translate",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun maybeOfferTranslation(tab: BrowserTab, web: WebView?, url: String) {
+        if (web == null || url.isBlank()) return
+        if (!prefs.getBoolean(KEY_TRANSLATE_PROMPTS, true)) return
+        val key = url.substringBefore('#')
+        if (translationOfferedFor.contains(key)) return
+        web.evaluateJavascript(
+            "(function(){try{return (document.documentElement.lang || '').toString().slice(0, 8);}catch(e){return '';}})()"
+        ) { value ->
+            if (tabs.getOrNull(activeTab) !== tab) return@evaluateJavascript
+            val language = value?.trim()?.trim('"')?.lowercase(Locale.ROOT)
+                ?.substringBefore('-')?.substringBefore('_').orEmpty()
+            val device = Locale.getDefault().language.lowercase(Locale.ROOT)
+            if (language.isBlank() || language.length > 3 || language == device) return@evaluateJavascript
+            translationOfferedFor.add(key)
+            showTranslateOffer(tab, language)
+        }
+    }
+
+    private fun showTranslateOffer(tab: BrowserTab, language: String) {
+        translateOfferBar?.let { if (it.parent != null) root.removeView(it) }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(6), dp(10))
+            background = rounded(surface, dp(16))
+            elevation = dp(6).toFloat()
+        }
+        bar.addView(TextView(this).apply {
+            text = "Translate this page from ${PageTranslation.label(language)}?"
+            textSize = 13f
+            setTextColor(fg)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(TextView(this).apply {
+            text = "Translate"
+            textSize = 13f
+            setTextColor(accent)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(6), dp(8), dp(6))
+            isClickable = true
+            setOnClickListener {
+                translateOfferBar?.let { if (it.parent != null) root.removeView(it) }
+                translateOfferBar = null
+                offerTranslation(tabs.getOrNull(activeTab)?.webView)
+            }
+        })
+        bar.addView(TextView(this).apply {
+            text = "No"
+            textSize = 13f
+            setTextColor(muted)
+            setPadding(dp(6), dp(6), dp(10), dp(6))
+            isClickable = true
+            setOnClickListener {
+                translateOfferBar?.let { if (it.parent != null) root.removeView(it) }
+                translateOfferBar = null
+            }
+        })
+        translateOfferBar = bar
+        root.addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+            leftMargin = dp(12)
+            rightMargin = dp(12)
+            bottomMargin = dp(16)
+        })
+        bar.postDelayed({
+            if (translateOfferBar === bar) {
+                if (bar.parent != null) root.removeView(bar)
+                translateOfferBar = null
+            }
+        }, 12000)
+    }
+
+    // ------------------------------------------------------------ downloads
+
+    private fun pauseOrResumeDownload(entry: DownloadInfo) {
+        if (entry.kind == "public") {
+            if (entry.status == DownloadManager.STATUS_PAUSED ||
+                entry.status == DownloadManager.STATUS_FAILED
+            ) {
+                DownloadCenter.resume(this, entry.id)
+            } else {
+                DownloadCenter.pause(this, entry.id)
+            }
+            Toast.makeText(this, "Download updated", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (entry.id < 0L) {
+            Toast.makeText(
+                this,
+                "Folder downloads cannot be paused; download it again from the site",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val manager = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return
+        try {
+            if (entry.status == DownloadManager.STATUS_PAUSED ||
+                entry.status == DownloadManager.STATUS_FAILED
+            ) {
+                manager.resumeDownload(entry.id)
+            } else {
+                manager.pauseDownload(entry.id)
+            }
+        } catch (_: Throwable) {
+            Toast.makeText(this, "This download cannot be paused", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun shareDownload(entry: DownloadInfo) {
+        val intent: Intent? = if (entry.kind == "public") {
+            DownloadCenter.shareIntent(this, entry.id)
+        } else {
+            val uri = entry.localUri
+            if (uri != null) {
+                Intent(Intent.ACTION_SEND).apply {
+                    type = resolveDownloadMime(entry)
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            } else null
+        }
+        if (intent == null) {
+            Toast.makeText(this, "This file is not ready to share", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            startActivity(Intent.createChooser(intent, "Share download"))
+        } catch (_: Throwable) {
+            Toast.makeText(this, "No app can share this file", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ------------------------------------------------- new tab, address bar, lock
+
+    private fun showNewTabPanel() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "New tab page"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(settingsRow("Search engine", searchEngine.name) {
+            val names = engines.map { it.name }.toTypedArray()
+            val checked = engines.indexOfFirst { it.name == searchEngine.name }.coerceAtLeast(0)
+            AlertDialog.Builder(this)
+                .setTitle("Search engine")
+                .setSingleChoiceItems(names, checked) { dialog, which ->
+                    searchEngine = engines[which]
+                    prefs.edit().putString(KEY_ENGINE, searchEngine.name).apply()
+                    sync?.markSettingsChanged()
+                    dialog.dismiss()
+                    hideOverlay(overlay)
+                    showNewTabPanel()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        })
+        body.addView(switchRow(
+            "Shortcuts",
+            "Show your pinned sites on the new tab page",
+            prefs.getBoolean(KEY_NTP_SHORTCUTS, true)
+        ) { checked ->
+            prefs.edit().putBoolean(KEY_NTP_SHORTCUTS, checked).apply()
+            sync?.markSettingsChanged()
+            rebuildHome()
+        })
+        body.addView(switchRow(
+            "News and stories",
+            "Show the discover feed under your shortcuts",
+            prefs.getBoolean(KEY_NTP_NEWS, true)
+        ) { checked ->
+            prefs.edit().putBoolean(KEY_NTP_NEWS, checked).apply()
+            sync?.markSettingsChanged()
+            rebuildHome()
+        })
+        body.addView(switchRow(
+            "Trending searches",
+            "Fill an empty address bar with trending searches",
+            prefs.getBoolean(KEY_NTP_TRENDING, true)
+        ) { checked ->
+            prefs.edit().putBoolean(KEY_NTP_TRENDING, checked).apply()
+            sync?.markSettingsChanged()
+        })
+        body.addView(switchRow(
+            "Downloads card",
+            "Show the downloads card on the new tab page",
+            prefs.getBoolean(KEY_NTP_DOWNLOADS, true)
+        ) { checked ->
+            prefs.edit().putBoolean(KEY_NTP_DOWNLOADS, checked).apply()
+            rebuildHome()
+        })
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        scroll.addView(body)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        showOverlay(overlay)
+    }
+
+    private fun showAddressBarPanel() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Address bar"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "Suggestions combine your bookmarks, history and open tabs with the search engine's own completions."
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, dp(8))
+        })
+        panel.addView(switchRow(
+            "Search engine suggestions",
+            "Send what you type to ${searchEngine.name} for completions",
+            prefs.getBoolean(KEY_REMOTE_SUGGESTIONS, true)
+        ) { checked ->
+            prefs.edit().putBoolean(KEY_REMOTE_SUGGESTIONS, checked).apply()
+            sync?.markSettingsChanged()
+        })
+        panel.addView(switchRow(
+            "Suggest pages from this device",
+            "Match bookmarks, history and open tabs",
+            prefs.getBoolean(KEY_LOCAL_SUGGESTIONS, true)
+        ) { checked ->
+            prefs.edit().putBoolean(KEY_LOCAL_SUGGESTIONS, checked).apply()
+            sync?.markSettingsChanged()
+        })
+        panel.addView(switchRow(
+            "Offer to translate pages",
+            "Ask before translating a page written in another language",
+            prefs.getBoolean(KEY_TRANSLATE_PROMPTS, true)
+        ) { checked ->
+            prefs.edit().putBoolean(KEY_TRANSLATE_PROMPTS, checked).apply()
+        })
+        panel.addView(settingsRow("Clear recent searches", "${loadRecentSearches().size} remembered") {
+            prefs.edit().remove(KEY_RECENT_SEARCHES).apply()
+            Toast.makeText(this, "Recent searches cleared", Toast.LENGTH_SHORT).show()
+            hideOverlay(overlay)
+            showAddressBarPanel()
+        })
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        showOverlay(overlay)
+    }
+
+    private fun showAppLockPanel() {
+        appLockEnabled = prefs.getBoolean(AppLock.KEY_APP_LOCK, false)
+        lockPasswords = prefs.getBoolean(AppLock.KEY_LOCK_PASSWORDS, false)
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "App lock"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = if (AppLock.isDeviceSecure(this)) {
+                "Uniq asks for your fingerprint, face, PIN, pattern or password. It never stores a copy of it."
+            } else {
+                "Add a screen lock in Android settings to protect Uniq with a fingerprint or PIN."
+            }
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, dp(8))
+        })
+        panel.addView(switchRow(
+            "Lock Uniq",
+            "Ask for the device lock every time Uniq opens",
+            appLockEnabled,
+            AppLock.isDeviceSecure(this)
+        ) { checked ->
+            appLockEnabled = checked
+            prefs.edit().putBoolean(AppLock.KEY_APP_LOCK, checked).apply()
+            if (checked) appLocked = false
+            Toast.makeText(this, if (checked) "App lock on" else "App lock off", Toast.LENGTH_SHORT).show()
+        })
+        panel.addView(switchRow(
+            "Lock saved passwords",
+            "Require the device lock before the password list opens",
+            lockPasswords,
+            AppLock.isDeviceSecure(this)
+        ) { checked ->
+            lockPasswords = checked
+            prefs.edit().putBoolean(AppLock.KEY_LOCK_PASSWORDS, checked).apply()
+        })
+        panel.addView(sectionLabel("PROFILES"))
+        val lockedIds = AppLock.lockedProfiles(this).toMutableSet()
+        val profiles = ProfileStore.profiles(this)
+        if (profiles.isEmpty()) {
+            panel.addView(TextView(this).apply {
+                text = "No profiles on this device yet."
+                textSize = 13f
+                setTextColor(muted)
+                setPadding(dp(4), dp(8), dp(4), 0)
+            })
+        }
+        profiles.forEach { profile ->
+            panel.addView(switchRow(
+                profile.displayName,
+                if (profile.id == ProfileStore.activeId(this)) "Active profile"
+                else "Require the device lock to open",
+                lockedIds.contains(profile.id),
+                AppLock.isDeviceSecure(this)
+            ) { checked ->
+                if (checked) lockedIds.add(profile.id) else lockedIds.remove(profile.id)
+                AppLock.setLockedProfiles(this, lockedIds)
+            })
+        }
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        scroll.addView(panel)
+        overlay.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+        showOverlay(overlay)
+    }
+
+    private fun showLockScreen() {
+        if (lockOverlay != null || !AppLock.isDeviceSecure(this)) return
+        val cover = FrameLayout(this).apply {
+            setBackgroundColor(bg)
+            isClickable = true
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(28), dp(28), dp(28), dp(28))
+        }
+        column.addView(TextView(this).apply {
+            text = "Uniq is locked"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        column.addView(TextView(this).apply {
+            text = "Unlock with your fingerprint, face, PIN, pattern or password."
+            textSize = 13f
+            setTextColor(muted)
+            setPadding(0, dp(8), 0, dp(20))
+        })
+        column.addView(actionButton("Unlock") { requestUnlockNow(null) }, LinearLayout.LayoutParams(-2, -2))
+        cover.addView(column, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        lockOverlay = cover
+        root.addView(cover, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun hideLockScreen() {
+        lockOverlay?.let { cover -> if (cover.parent != null) root.removeView(cover) }
+        lockOverlay = null
+    }
+
+    private fun maybeShowLockScreen() {
+        if (standaloneMode) return
+        appLockEnabled = prefs.getBoolean(AppLock.KEY_APP_LOCK, false)
+        lockPasswords = prefs.getBoolean(AppLock.KEY_LOCK_PASSWORDS, false)
+        val profileLocked = AppLock.lockedProfiles(this).contains(ProfileStore.activeId(this))
+        if ((appLockEnabled || profileLocked) && AppLock.isDeviceSecure(this)) {
+            appLocked = true
+            showLockScreen()
+        }
+    }
+
+    private fun requestUnlockNow(action: (() -> Unit)?) {
+        pendingUnlockAction = action
+        authenticating = true
+        if (!AppLock.requestUnlock(this, REQ_UNLOCK)) {
+            authenticating = false
+            pendingUnlockAction = null
+        }
     }
 
     private fun buildVisitedTile(shortcut: Shortcut): View {
@@ -1326,6 +2062,8 @@ class BrowserActivity : Activity() {
             addJavascriptInterface(ChromeBridge(), "UniqChrome")
             addJavascriptInterface(PasswordBridge(), "UniqPasswords")
             addJavascriptInterface(DownloadBridge(), "UniqDownload")
+            addJavascriptInterface(ReaderBridge(), "UniqReader")
+            addJavascriptInterface(TranslateBridge(), "UniqTranslate")
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
             attachScrollHide(this)
             setOnTouchListener { view, event ->
@@ -1422,6 +2160,7 @@ class BrowserActivity : Activity() {
                     }
                     if (url != null) injectPageRules(view, url)
                     if (url != null && !tab.incognito) recordHistory(url, tab.title)
+                    if (url != null && tabs.getOrNull(activeTab) === tab) maybeOfferTranslation(tab, view, url)
                 }
 
                 override fun onReceivedError(
@@ -1684,21 +2423,17 @@ class BrowserActivity : Activity() {
                 preferred.contains('.') -> preferred
                 else -> preferred + "." + guessed.substringAfterLast('.', "bin")
             }
-            val request = DownloadManager.Request(Uri.parse(url)).apply {
-                setTitle(name)
-                setDescription("Downloading from ${Uri.parse(url).host ?: "the web"}")
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setAllowedOverMetered(true)
-                setAllowedOverRoaming(false)
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
-                if (!mimeType.isNullOrBlank()) setMimeType(mimeType)
-                userAgent?.takeIf { it.isNotBlank() }?.let { addRequestHeader("User-Agent", it) }
-                CookieManager.getInstance().getCookie(url)?.let { addRequestHeader("Cookie", it) }
-            }
-            val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            val id = manager.enqueue(request)
-            rememberDownloadId(id)
-            Toast.makeText(this, "Download started", Toast.LENGTH_SHORT).show()
+            // Saved through MediaStore into the public Downloads folder: the file belongs to
+            // the device, not to Uniq, so uninstalling the app no longer removes it.
+            DownloadCenter.enqueue(
+                this,
+                url,
+                name,
+                mimeType?.takeIf { it.isNotBlank() },
+                userAgent,
+                CookieManager.getInstance().getCookie(url)
+            )
+            Toast.makeText(this, "Download queued", Toast.LENGTH_SHORT).show()
         } catch (_: Throwable) {
             Toast.makeText(this, "Could not start the download", Toast.LENGTH_SHORT).show()
         }
@@ -1757,7 +2492,7 @@ class BrowserActivity : Activity() {
         val id = -System.nanoTime().coerceAtLeast(1L)
         updateCustomDownload(DownloadInfo(id, preferredName ?: "Downloading file", DownloadManager.STATUS_RUNNING, 0, mimeType, null))
         Toast.makeText(this, "Download started in selected folder", Toast.LENGTH_SHORT).show()
-        thread(name = "uniq-custom-download") {
+        customDownloadQueue.execute {
             var connection: HttpURLConnection? = null
             var documentUri: Uri? = null
             var displayName = preferredName ?: "Download"
@@ -1890,6 +2625,19 @@ class BrowserActivity : Activity() {
     @Deprecated("Deprecated in Android; retained for the platform document-tree picker result")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_UNLOCK) {
+            authenticating = false
+            if (resultCode == RESULT_OK) {
+                appLocked = false
+                hideLockScreen()
+                val action = pendingUnlockAction
+                pendingUnlockAction = null
+                action?.invoke()
+            } else if (appLocked) {
+                showLockScreen()
+            }
+            return
+        }
         if (requestCode == REQ_FILE_CHOOSER) {
             val callback = pendingFileChooser
             pendingFileChooser = null
@@ -2276,7 +3024,12 @@ class BrowserActivity : Activity() {
         }
     }
 
-    private data class SuggestItem(val label: String, val detail: String?, val url: String?)
+    private data class SuggestItem(
+        val label: String,
+        val detail: String?,
+        val url: String?,
+        val action: String = ""
+    )
 
     private fun updateSuggestions(raw: String) {
         suggestRunnable?.let { suggestHandler.removeCallbacks(it) }
@@ -2300,8 +3053,16 @@ class BrowserActivity : Activity() {
         suggestHandler.postDelayed(task, 120)
     }
 
-    private fun recentSuggestions(): List<SuggestItem> =
-        loadRecentSearches().take(6).map { SuggestItem(it, null, null) }
+    private fun recentSuggestions(): List<SuggestItem> {
+        val recent = loadRecentSearches().take(5).map { SuggestItem(it, null, null) }
+        if (recent.isEmpty()) return recent
+        return recent + SuggestItem(
+            "Clear recent searches",
+            "Remove these suggestions",
+            null,
+            "clear"
+        )
+    }
 
     private fun historySuggestions(query: String, limit: Int): List<SuggestItem> {
         val needle = query.lowercase(Locale.ROOT)
@@ -2318,11 +3079,21 @@ class BrowserActivity : Activity() {
     private fun fetchSuggestions(query: String, token: Int) {
         thread(name = "uniq-suggestions") {
             val asUrl = if (UrlTools.looksLikeUrl(query)) UrlTools.normalizeUrl(query) else null
-            // Chromium's history provider matches the URL and the page title, top three.
-            val local = historySuggestions(query, 3)
-            val remote = try {
-                querySuggestions(query)
-            } catch (_: Throwable) {
+            // Bookmarks, history and open tabs are searched together; the search engine's
+            // completions are only fetched when the reader leaves that switch on.
+            val local = mutableListOf<SuggestItem>()
+            if (prefs.getBoolean(KEY_LOCAL_SUGGESTIONS, true)) {
+                local.addAll(historySuggestions(query, 3))
+                local.addAll(bookmarkSuggestions(query, 2))
+                local.addAll(openTabSuggestions(query, 2))
+            }
+            val remote = if (prefs.getBoolean(KEY_REMOTE_SUGGESTIONS, true)) {
+                try {
+                    querySuggestions(query)
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+            } else {
                 emptyList()
             }
             val seen = mutableSetOf<String>()
@@ -2346,9 +3117,46 @@ class BrowserActivity : Activity() {
             }
             runOnUiThread {
                 if (token != suggestToken || !address.hasFocus()) return@runOnUiThread
-                renderSuggestions(items.take(6), query)
+                renderSuggestions(items.take(8), query)
             }
         }
+    }
+
+    private fun bookmarkSuggestions(query: String, limit: Int): List<SuggestItem> {
+        val needle = query.lowercase(Locale.ROOT)
+        return liveSavedPages(KEY_BOOKMARKS).asSequence()
+            .filter {
+                it.url.lowercase(Locale.ROOT).contains(needle) ||
+                    it.title.lowercase(Locale.ROOT).contains(needle)
+            }
+            .take(limit)
+            .map {
+                SuggestItem(
+                    it.title.ifBlank { displayUrl(it.url) },
+                    "Bookmark \u00b7 ${displayUrl(it.url)}",
+                    it.url
+                )
+            }
+            .toList()
+    }
+
+    private fun openTabSuggestions(query: String, limit: Int): List<SuggestItem> {
+        val needle = query.lowercase(Locale.ROOT)
+        return tabs.asSequence()
+            .filter { !it.incognito && it.url.isNotBlank() }
+            .filter {
+                it.url.lowercase(Locale.ROOT).contains(needle) ||
+                    it.title.lowercase(Locale.ROOT).contains(needle)
+            }
+            .take(limit)
+            .map {
+                SuggestItem(
+                    it.title.ifBlank { displayUrl(it.url) },
+                    "Open tab \u00b7 ${displayUrl(it.url)}",
+                    it.url
+                )
+            }
+            .toList()
     }
 
     private fun suggestionEndpoint(): String = when (searchEngine.name) {
@@ -2412,13 +3220,18 @@ class BrowserActivity : Activity() {
             } else {
                 secondary.visibility = View.GONE
             }
+            val target = item.url
             row.setOnClickListener {
-                val target = item.url
-                if (target != null) {
-                    address.clearFocus()
-                    navigate(target)
-                } else {
-                    pickSuggestion(item.label)
+                when {
+                    item.action == "clear" -> {
+                        prefs.edit().remove(KEY_RECENT_SEARCHES).apply()
+                        updateSuggestions(address.text.toString())
+                    }
+                    target != null -> {
+                        address.clearFocus()
+                        navigate(target)
+                    }
+                    else -> pickSuggestion(item.label)
                 }
             }
             row.visibility = View.VISIBLE
@@ -2455,6 +3268,10 @@ class BrowserActivity : Activity() {
     // Chrome fills the empty omnibox with what people are searching right now.
     private fun showTrendingSearches() {
         if (!::suggestPanel.isInitialized) return
+        if (!prefs.getBoolean(KEY_NTP_TRENDING, true)) {
+            hideTrendingSearches()
+            return
+        }
         val list = ensureTrendList()
         val header = trendHeader ?: return
         fun fill(items: List<String>) {
@@ -3285,6 +4102,47 @@ class BrowserActivity : Activity() {
         }, LinearLayout.LayoutParams(-2, -2))
         panel.addView(countRow, LinearLayout.LayoutParams(-1, -2))
 
+        val cleanupRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        fun cleanupAction(label: String, action: () -> Unit) {
+            cleanupRow.addView(TextView(this).apply {
+                text = label
+                textSize = 12f
+                setTextColor(accent)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = rounded(surface, dp(16))
+                isClickable = true
+                setOnClickListener { action() }
+            }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
+        }
+        cleanupAction("Close duplicates") {
+            closeDuplicateTabs()
+            hideOverlay(overlay)
+            if (tabs.isNotEmpty()) showTabSwitcher()
+        }
+        cleanupAction("Recently closed") {
+            hideOverlay(overlay)
+            showRecentlyClosedPanel()
+        }
+        cleanupAction("Save group") {
+            val groupName = if (groupFilter.isNotBlank()) groupFilter
+            else tabs.getOrNull(activeTab)?.group.orEmpty()
+            if (groupName.isBlank()) {
+                Toast.makeText(this, "Put a tab in a group first", Toast.LENGTH_SHORT).show()
+            } else {
+                saveGroupForLater(groupName)
+                hideOverlay(overlay)
+                showTabSwitcher()
+            }
+        }
+        panel.addView(android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(cleanupRow)
+        }, LinearLayout.LayoutParams(-1, -2))
+
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         var renderList: () -> Unit = {}
 
@@ -3487,6 +4345,7 @@ class BrowserActivity : Activity() {
     }
 
     private fun closeTab(index: Int) {
+        tabs.getOrNull(index)?.let { rememberClosedTab(it) }
         if (tabs.size <= 1) {
             val tab = tabs[0]
             tab.startScript?.remove()
@@ -3506,6 +4365,7 @@ class BrowserActivity : Activity() {
 
     // Chrome's "close all tabs": everything shuts down and one fresh tab is left behind.
     private fun closeAllTabs() {
+        tabs.forEach { tab -> rememberClosedTab(tab) }
         tabs.forEach { tab ->
             tab.startScript?.remove()
             tab.startScript = null
@@ -3520,6 +4380,319 @@ class BrowserActivity : Activity() {
         tabs.add(BrowserTab())
         activeTab = 0
         renderActiveTab()
+    }
+
+    // -------------------------------------------------------- tab cleanup
+
+    private data class ClosedTab(val title: String, val url: String, val time: Long)
+    private data class SavedTabGroup(val name: String, val tabs: List<Shortcut>, val time: Long)
+
+    private fun rememberClosedTab(tab: BrowserTab) {
+        if (tab.incognito || tab.url.isBlank()) return
+        val entries = loadClosedTabs().toMutableList()
+        entries.add(
+            0,
+            ClosedTab(
+                title = tab.title.ifBlank { displayUrl(tab.url) },
+                url = tab.url,
+                time = System.currentTimeMillis()
+            )
+        )
+        val array = JSONArray()
+        entries.take(20).forEach { entry ->
+            array.put(JSONObject().apply {
+                put("title", entry.title)
+                put("url", entry.url)
+                put("time", entry.time)
+            })
+        }
+        prefs.edit().putString(KEY_RECENT_CLOSED, array.toString()).apply()
+    }
+
+    private fun loadClosedTabs(): List<ClosedTab> {
+        val raw = prefs.getString(KEY_RECENT_CLOSED, null) ?: return emptyList()
+        val result = mutableListOf<ClosedTab>()
+        try {
+            val array = JSONArray(raw)
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val url = item.optString("url")
+                if (url.isBlank()) continue
+                result.add(
+                    ClosedTab(
+                        title = item.optString("title", displayUrl(url)),
+                        url = url,
+                        time = item.optLong("time", 0L)
+                    )
+                )
+            }
+        } catch (_: Throwable) {
+            result.clear()
+        }
+        return result
+    }
+
+    private fun closeDuplicateTabs() {
+        val activeKey = tabs.getOrNull(activeTab)?.url.orEmpty()
+            .trim().trimEnd('/').lowercase(Locale.ROOT)
+        val keep = mutableSetOf<String>()
+        if (activeKey.isNotEmpty()) keep.add(activeKey)
+        val duplicates = mutableListOf<Int>()
+        tabs.forEachIndexed { index, tab ->
+            if (index == activeTab) return@forEachIndexed
+            val key = tab.url.trim().trimEnd('/').lowercase(Locale.ROOT)
+            if (key.isEmpty()) return@forEachIndexed
+            if (!keep.add(key)) duplicates.add(index)
+        }
+        duplicates.sortedDescending().forEach { closeTab(it) }
+        Toast.makeText(
+            this,
+            when {
+                duplicates.isEmpty() -> "No duplicate tabs"
+                duplicates.size == 1 -> "Closed 1 duplicate tab"
+                else -> "Closed ${duplicates.size} duplicate tabs"
+            },
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun showRecentlyClosedPanel() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Recently closed"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val entries = loadClosedTabs()
+        if (entries.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "Tabs you close appear here, ready to open again."
+                textSize = 14f
+                setTextColor(muted)
+                setPadding(dp(4), dp(12), dp(4), 0)
+            })
+        }
+        entries.forEach { entry ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = rounded(surface, dp(14))
+                isClickable = true
+                setOnClickListener {
+                    hideOverlay(overlay)
+                    openInNewTab(entry.url)
+                }
+            }
+            row.addView(TextView(this).apply {
+                text = entry.title
+                textSize = 15f
+                setTextColor(fg)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            row.addView(TextView(this).apply {
+                text = displayUrl(entry.url)
+                textSize = 12f
+                setTextColor(muted)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(3), 0, 0)
+            })
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        }
+        if (entries.isNotEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "Restore all"
+                textSize = 13f
+                setTextColor(accent)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(4), dp(10), 0, dp(6))
+                isClickable = true
+                setOnClickListener {
+                    hideOverlay(overlay)
+                    entries.take(10).forEach { openInNewTab(it.url) }
+                }
+            })
+            list.addView(TextView(this).apply {
+                text = "Clear list"
+                textSize = 13f
+                setTextColor(muted)
+                setPadding(dp(4), dp(6), 0, dp(6))
+                isClickable = true
+                setOnClickListener {
+                    prefs.edit().remove(KEY_RECENT_CLOSED).apply()
+                    hideOverlay(overlay)
+                    showRecentlyClosedPanel()
+                }
+            })
+        }
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        scroll.addView(list)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        showOverlay(overlay)
+    }
+
+    private fun loadSavedGroups(): List<SavedTabGroup> {
+        val raw = prefs.getString(KEY_SAVED_GROUPS, null) ?: return emptyList()
+        val result = mutableListOf<SavedTabGroup>()
+        try {
+            val array = JSONArray(raw)
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val name = item.optString("name")
+                if (name.isBlank()) continue
+                val tabsArray = item.optJSONArray("tabs") ?: JSONArray()
+                val members = mutableListOf<Shortcut>()
+                for (tabIndex in 0 until tabsArray.length()) {
+                    val tab = tabsArray.optJSONObject(tabIndex) ?: continue
+                    val url = tab.optString("url")
+                    if (url.isBlank()) continue
+                    members.add(Shortcut(tab.optString("title", displayUrl(url)), url))
+                }
+                result.add(SavedTabGroup(name, members, item.optLong("time", 0L)))
+            }
+        } catch (_: Throwable) {
+            result.clear()
+        }
+        return result
+    }
+
+    private fun saveSavedGroups(groups: List<SavedTabGroup>) {
+        val array = JSONArray()
+        groups.take(20).forEach { group ->
+            val members = JSONArray()
+            group.tabs.forEach { shortcut ->
+                members.put(JSONObject().apply {
+                    put("title", shortcut.label)
+                    put("url", shortcut.url)
+                })
+            }
+            array.put(JSONObject().apply {
+                put("name", group.name)
+                put("tabs", members)
+                put("time", group.time)
+            })
+        }
+        prefs.edit().putString(KEY_SAVED_GROUPS, array.toString()).apply()
+    }
+
+    private fun saveGroupForLater(name: String) {
+        val members = tabs.filter { it.group == name && it.url.isNotBlank() && !it.incognito }
+        if (members.isEmpty()) {
+            Toast.makeText(this, "That group has no pages to save", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val groups = loadSavedGroups().filterNot { it.name == name }.toMutableList()
+        groups.add(
+            0,
+            SavedTabGroup(
+                name = name,
+                tabs = members.map { tab ->
+                    Shortcut(tab.title.ifBlank { displayUrl(tab.url) }, tab.url)
+                },
+                time = System.currentTimeMillis()
+            )
+        )
+        saveSavedGroups(groups)
+        Toast.makeText(this, "Saved group \"$name\"", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openSavedGroup(group: SavedTabGroup) {
+        if (group.tabs.isEmpty()) return
+        group.tabs.forEach { shortcut ->
+            addTab()
+            tabs[activeTab].group = group.name
+            navigate(shortcut.url)
+        }
+    }
+
+    private fun showSavedGroupsPanel() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Saved tab groups"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val groups = loadSavedGroups()
+        if (groups.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "Save a tab group from the tab switcher and open it again later."
+                textSize = 14f
+                setTextColor(muted)
+                setPadding(dp(4), dp(12), dp(4), 0)
+            })
+        }
+        groups.forEach { group ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = rounded(surface, dp(14))
+                isClickable = true
+                setOnClickListener {
+                    hideOverlay(overlay)
+                    openSavedGroup(group)
+                }
+                setOnLongClickListener {
+                    AlertDialog.Builder(this@BrowserActivity)
+                        .setTitle("Remove \"${group.name}\"?")
+                        .setPositiveButton("Remove") { _, _ ->
+                            saveSavedGroups(loadSavedGroups().filterNot { it.name == group.name })
+                            hideOverlay(overlay)
+                            showSavedGroupsPanel()
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                    true
+                }
+            }
+            row.addView(TextView(this).apply {
+                text = group.name
+                textSize = 15f
+                setTextColor(fg)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            row.addView(TextView(this).apply {
+                text = "${group.tabs.size} tab${if (group.tabs.size == 1) "" else "s"} \u00b7 Tap to open"
+                textSize = 12f
+                setTextColor(muted)
+                setPadding(0, dp(3), 0, 0)
+            })
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        }
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
+        scroll.addView(list)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        showOverlay(overlay)
     }
 
     private fun showSidebar() {
@@ -3777,6 +4950,22 @@ class BrowserActivity : Activity() {
             dismissSidebar(overlay, panel)
             showFindBar()
         })
+        body.addView(settingsRow("Reader mode", "Strip the clutter and read the article") {
+            dismissSidebar(overlay, panel)
+            enterReaderMode()
+        })
+        body.addView(settingsRow("Translate page", "Pick a language for this page") {
+            dismissSidebar(overlay, panel)
+            offerTranslation(tabs.getOrNull(activeTab)?.webView)
+        })
+        body.addView(settingsRow("New tab page", "Search engine, shortcuts and news") {
+            dismissSidebar(overlay, panel)
+            showNewTabPanel()
+        })
+        body.addView(settingsRow("Address bar", "Suggestions and search behavior") {
+            dismissSidebar(overlay, panel)
+            showAddressBarPanel()
+        })
         body.addView(settingsRow("Add shortcut", "Pin a site to your home screen") {
             dismissSidebar(overlay, panel)
             showHome()
@@ -3838,6 +5027,24 @@ class BrowserActivity : Activity() {
                 "Add a page from Settings to read it later."
             )
         })
+        val offlineCount = ReaderMode.load(prefs).size
+        body.addView(settingsRow(
+            "Offline reading",
+            if (offlineCount == 0) "Save an article from Reader mode"
+            else "$offlineCount article${if (offlineCount == 1) "" else "s"} saved"
+        ) {
+            dismissSidebar(overlay, panel)
+            showOfflineArticlesPanel()
+        })
+        val savedGroupCount = loadSavedGroups().size
+        body.addView(settingsRow(
+            "Saved tab groups",
+            if (savedGroupCount == 0) "Keep a tab group for later"
+            else "$savedGroupCount saved"
+        ) {
+            dismissSidebar(overlay, panel)
+            showSavedGroupsPanel()
+        })
 
         body.addView(sectionLabel("EXTENSIONS"))
         body.addView(settingsRow(
@@ -3850,9 +5057,23 @@ class BrowserActivity : Activity() {
         })
 
         body.addView(sectionLabel("PRIVACY"))
+        body.addView(settingsRow(
+            "App lock",
+            when {
+                appLockEnabled -> "Uniq asks for your fingerprint or device PIN"
+                else -> "Protect Uniq, profiles and saved passwords"
+            }
+        ) {
+            dismissSidebar(overlay, panel)
+            showAppLockPanel()
+        })
         body.addView(settingsRow("Passwords", passwordsDetail()) {
             dismissSidebar(overlay, panel)
-            showPasswordsPanel()
+            if (lockPasswords && !appLocked) {
+                requestUnlockNow { showPasswordsPanel() }
+            } else {
+                showPasswordsPanel()
+            }
         })
         body.addView(settingsRow("Site permissions", sitePermissionsDetail()) {
             dismissSidebar(overlay, panel)
@@ -4210,10 +5431,50 @@ class BrowserActivity : Activity() {
         })
         panel.addView(locationRow, LinearLayout.LayoutParams(-1, -2).apply {
             topMargin = dp(6)
-            bottomMargin = dp(10)
         })
-
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panel.addView(TextView(this).apply {
+            text = "Files are saved in public storage, so they stay on the device after Uniq is uninstalled."
+            textSize = 11f
+            setTextColor(muted)
+            setPadding(dp(4), dp(6), dp(4), 0)
+        })
+        val sortRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(6), dp(4), dp(8))
+        }
+        sortRow.addView(TextView(this).apply {
+            text = "Sorted by ${downloadSortLabel()}"
+            textSize = 12f
+            setTextColor(muted)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        sortRow.addView(TextView(this).apply {
+            text = "Sort"
+            textSize = 12f
+            setTextColor(accent)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(4), dp(4), dp(4))
+            isClickable = true
+            setOnClickListener {
+                val options = arrayOf("Newest", "Name", "Size", "Status")
+                val values = arrayOf("newest", "name", "size", "status")
+                val checked = values.indexOf(downloadSort).coerceAtLeast(0)
+                AlertDialog.Builder(this@BrowserActivity)
+                    .setTitle("Sort downloads")
+                    .setSingleChoiceItems(options, checked) { dialog, which ->
+                        downloadSort = values[which]
+                        prefs.edit().putString(KEY_DOWNLOAD_SORT, downloadSort).apply()
+                        dialog.dismiss()
+                        hideOverlay(overlay)
+                        showDownloadsPanel()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        })
+        panel.addView(sortRow, LinearLayout.LayoutParams(-1, -2))
+
         val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
         scroll.addView(list)
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -4245,10 +5506,24 @@ class BrowserActivity : Activity() {
         }
     }
 
+    private fun sortedDownloads(entries: List<DownloadInfo>): List<DownloadInfo> = when (downloadSort) {
+        "name" -> entries.sortedBy { it.title.lowercase(Locale.ROOT) }
+        "size" -> entries.sortedByDescending { it.size }
+        "status" -> entries.sortedBy { it.status }
+        else -> entries
+    }
+
+    private fun downloadSortLabel(): String = when (downloadSort) {
+        "name" -> "Name"
+        "size" -> "Size"
+        "status" -> "Status"
+        else -> "Newest"
+    }
+
     private fun populateDownloads(overlay: View, list: LinearLayout) {
         if (activeOverlay !== overlay) return
         list.removeAllViews()
-        val entries = loadDownloads()
+        val entries = sortedDownloads(loadDownloads())
         if (entries.isEmpty()) {
             list.addView(TextView(this).apply {
                 text = "Nothing downloaded yet. Files you save from a website appear here with their progress."
@@ -4287,6 +5562,38 @@ class BrowserActivity : Activity() {
                 setOnClickListener { confirmDeleteDownload(entry) }
             }, LinearLayout.LayoutParams(dp(32), dp(32)))
             row.addView(top, LinearLayout.LayoutParams(-1, -2))
+            // Pause/resume, retry, share and open are one tap away for every download.
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, 0)
+            }
+            fun addAction(label: String, action: () -> Unit) {
+                actions.addView(TextView(this).apply {
+                    text = label
+                    textSize = 12f
+                    setTextColor(accent)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(dp(4), dp(6), dp(14), dp(6))
+                    isClickable = true
+                    setOnClickListener { action() }
+                })
+            }
+            if (entry.status != DownloadManager.STATUS_SUCCESSFUL) {
+                addAction(if (entry.status == DownloadManager.STATUS_PAUSED) "Resume" else "Pause") {
+                    pauseOrResumeDownload(entry)
+                }
+            }
+            if (entry.status == DownloadManager.STATUS_FAILED) {
+                addAction("Retry") {
+                    pauseOrResumeDownload(entry)
+                }
+            }
+            if (entry.status == DownloadManager.STATUS_SUCCESSFUL) {
+                addAction("Share") { shareDownload(entry) }
+                addAction("Open") { openDownloaded(entry) }
+            }
+            row.addView(actions, LinearLayout.LayoutParams(-1, -2))
             row.addView(TextView(this).apply {
                 text = downloadStatusText(entry)
                 textSize = 12f
@@ -4323,7 +5630,9 @@ class BrowserActivity : Activity() {
             .setTitle("Delete download?")
             .setMessage("${entry.title}\n\nThe downloaded file is removed from your device.")
             .setPositiveButton("Delete") { _, _ ->
-                if (entry.id < 0L) {
+                if (entry.kind == "public") {
+                    DownloadCenter.remove(this, entry.id)
+                } else if (entry.id < 0L) {
                     entry.localUri?.let { try { DocumentsContract.deleteDocument(contentResolver, it) } catch (_: Throwable) {} }
                     forgetCustomDownload(entry.id)
                 } else {
@@ -4349,6 +5658,19 @@ class BrowserActivity : Activity() {
             return
         }
         val mime = resolveDownloadMime(entry)
+        if (entry.kind == "public") {
+            val intent = DownloadCenter.openIntent(this, entry.id)
+            if (intent != null) {
+                if (launchFileView(intent.data ?: Uri.EMPTY, mime)) return
+                try {
+                    startActivity(intent)
+                    return
+                } catch (_: Throwable) {
+                }
+            }
+            Toast.makeText(this, "The downloaded file is no longer on the device", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (entry.id < 0L) {
             val uri = entry.localUri
             if (uri == null || (!launchFileView(uri, mime) && !launchFileView(uri, "*/*"))) {
@@ -4820,6 +6142,26 @@ class BrowserActivity : Activity() {
 
     private fun loadDownloads(): List<DownloadInfo> {
         val entries = loadCustomDownloads().toMutableList()
+        DownloadCenter.entries(this).forEach { item ->
+            val progress = when {
+                item.total > 0L -> ((item.downloaded * 100L) / item.total).toInt().coerceIn(0, 100)
+                item.status == DownloadManager.STATUS_SUCCESSFUL -> 100
+                else -> 0
+            }
+            entries.add(
+                DownloadInfo(
+                    id = item.id,
+                    title = item.name,
+                    status = item.status,
+                    progress = progress,
+                    mimeType = item.mime,
+                    localUri = null,
+                    kind = "public",
+                    size = item.total,
+                    url = item.url
+                )
+            )
+        }
         val ids = loadDownloadIds()
         if (ids.isEmpty()) return entries
         val manager = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return entries
@@ -5054,6 +6396,11 @@ class BrowserActivity : Activity() {
         themeMode = prefs.getInt(KEY_THEME, THEME_SYSTEM)
         blockerEnabled = prefs.getBoolean(KEY_BLOCKING, true)
         desktopSite = prefs.getBoolean(KEY_DESKTOP, false)
+        readerTheme = prefs.getInt(ReaderMode.KEY_THEME, ReaderMode.THEME_LIGHT)
+        readerTextSize = prefs.getInt(ReaderMode.KEY_SIZE, 18).coerceIn(12, 30)
+        downloadSort = prefs.getString(KEY_DOWNLOAD_SORT, "newest") ?: "newest"
+        appLockEnabled = prefs.getBoolean(AppLock.KEY_APP_LOCK, false)
+        lockPasswords = prefs.getBoolean(AppLock.KEY_LOCK_PASSWORDS, false)
         shortcuts = loadShortcuts()
         userScripts = loadUserScripts()
         removeExampleUserScript()
@@ -5114,6 +6461,7 @@ class BrowserActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (appLocked) showLockScreen()
         if (waitingForInstallPermission) {
             waitingForInstallPermission = false
             val apkFile = pendingUpdateInstallFile
@@ -5174,6 +6522,7 @@ class BrowserActivity : Activity() {
 
     override fun onPause() {
         if (!standaloneMode) saveSession()
+        if (appLockEnabled && !authenticating && !isChangingConfigurations) appLocked = true
         sync?.stop()
         super.onPause()
     }
@@ -5190,6 +6539,36 @@ class BrowserActivity : Activity() {
         fun start(url: String?, name: String?) {
             if (url.isNullOrBlank()) return
             runOnUiThread { startDownload(url, null, null, null, name) }
+        }
+    }
+
+    inner class ReaderBridge {
+        @JavascriptInterface
+        fun show(payload: String?) {
+            val article = ReaderMode.parse(payload) ?: return
+            runOnUiThread {
+                if (!isFinishing) showReaderOverlay(article)
+            }
+        }
+    }
+
+    inner class TranslateBridge {
+        @JavascriptInterface
+        fun collect(payload: String?) {
+            val raw = payload?.trim().orEmpty()
+            if (raw.isEmpty()) return
+            val texts = mutableListOf<String>()
+            try {
+                val array = JSONArray(raw)
+                for (index in 0 until array.length()) {
+                    val value = array.optString(index)
+                    if (value.isNotBlank()) texts.add(value)
+                }
+            } catch (_: Throwable) {
+                return
+            }
+            if (texts.isEmpty()) return
+            runOnUiThread { translateCollected(texts) }
         }
     }
 
@@ -8109,6 +9488,16 @@ class BrowserActivity : Activity() {
         const val KEY_CUSTOM_DOWNLOADS = "custom_downloads"
         const val KEY_DOWNLOAD_FOLDER_URI = "download_folder_uri"
         const val KEY_USERSCRIPTS = "userscripts"
+        const val KEY_NTP_SHORTCUTS = "ntp_shortcuts"
+        const val KEY_NTP_NEWS = "ntp_news"
+        const val KEY_NTP_TRENDING = "ntp_trending"
+        const val KEY_NTP_DOWNLOADS = "ntp_downloads"
+        const val KEY_REMOTE_SUGGESTIONS = "remote_suggestions"
+        const val KEY_LOCAL_SUGGESTIONS = "local_suggestions"
+        const val KEY_TRANSLATE_PROMPTS = "translate_prompts"
+        const val KEY_DOWNLOAD_SORT = "download_sort"
+        const val KEY_RECENT_CLOSED = "recently_closed"
+        const val KEY_SAVED_GROUPS = "saved_tab_groups"
         const val KEY_RECENT_SEARCHES = "recent_searches"
         const val KEY_BOOKMARKS = "bookmarks"
         const val KEY_READING_LIST = "reading_list"
@@ -8132,5 +9521,6 @@ class BrowserActivity : Activity() {
         const val REQ_SITE_PERMISSION = 43
         const val REQ_DOWNLOAD_FOLDER = 44
         const val REQ_FILE_CHOOSER = 45
+        const val REQ_UNLOCK = 46
     }
 }
