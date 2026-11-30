@@ -392,9 +392,9 @@ class BrowserActivity : Activity() {
 
     private fun checkForRequiredUpdate() {
         val installedVersion = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.2.2"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.3.0"
         } catch (_: Throwable) {
-            "1.2.2"
+            "1.3.0"
         }
         AppUpdate.check(installedVersion) { update ->
             if (update != null && !isFinishing && !isDestroyed && forceUpdateOverlay == null) {
