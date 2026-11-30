@@ -1204,10 +1204,10 @@ class BrowserActivity : Activity() {
             setOnClickListener {
                 if (ReaderMode.isSaved(prefs, article.url)) {
                     ReaderMode.remove(prefs, article.url)
-                    Toast.makeText(this, "Offline copy removed", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@BrowserActivity, "Offline copy removed", Toast.LENGTH_SHORT).show()
                 } else {
                     ReaderMode.save(prefs, article)
-                    Toast.makeText(this, "Saved for offline reading", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@BrowserActivity, "Saved for offline reading", Toast.LENGTH_SHORT).show()
                 }
                 showReaderOverlay(article)
             }
@@ -1466,18 +1466,11 @@ class BrowserActivity : Activity() {
             ).show()
             return
         }
-        val manager = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return
-        try {
-            if (entry.status == DownloadManager.STATUS_PAUSED ||
-                entry.status == DownloadManager.STATUS_FAILED
-            ) {
-                manager.resumeDownload(entry.id)
-            } else {
-                manager.pauseDownload(entry.id)
-            }
-        } catch (_: Throwable) {
-            Toast.makeText(this, "This download cannot be paused", Toast.LENGTH_SHORT).show()
-        }
+        Toast.makeText(
+            this,
+            "Downloads started by an older version of Uniq cannot be paused",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun shareDownload(entry: DownloadInfo) {
@@ -1667,7 +1660,7 @@ class BrowserActivity : Activity() {
         header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
         panel.addView(header, LinearLayout.LayoutParams(-1, -2))
         panel.addView(TextView(this).apply {
-            text = if (AppLock.isDeviceSecure(this)) {
+            text = if (AppLock.isDeviceSecure(this@BrowserActivity)) {
                 "Uniq asks for your fingerprint, face, PIN, pattern or password. It never stores a copy of it."
             } else {
                 "Add a screen lock in Android settings to protect Uniq with a fingerprint or PIN."
