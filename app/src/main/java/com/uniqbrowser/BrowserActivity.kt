@@ -4978,7 +4978,7 @@ class BrowserActivity : Activity() {
             "Userscripts",
             if (userScripts.isEmpty()) "Add your own page scripts"
             else "${userScripts.count { it.enabled }} of ${userScripts.size} active"
-        }) {
+        ) {
             dismissSidebar(overlay, panel)
             showUserScriptsPanel()
         })
