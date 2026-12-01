@@ -156,6 +156,32 @@ class HistoryStore(context: Context) {
     }
 
     /**
+     * Replaces the whole history with [entries] (newest first, at most [MAX_ROWS]).
+     * Used by sync after merging remote history: the merged list is already the final
+     * state, so a single transaction replaces the table instead of upserting row by
+     * row. Times are stored exactly as given — unlike [record], nothing is re-stamped
+     * to "now", so a merged remote visit keeps its real visit time.
+     */
+    fun replace(entries: List<HistoryEntry>) {
+        ensureMigrated()
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete(TABLE, null, null)
+            entries.take(MAX_ROWS).forEach { entry ->
+                db.execSQL(
+                    "INSERT OR REPLACE INTO $TABLE " +
+                        "(url, title, time, visit_count) VALUES (?, ?, ?, ?)",
+                    arrayOf<Any>(entry.url, entry.title, entry.time, entry.visitCount)
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
      * One-time import of the legacy SharedPreferences JSON history
      * (key [LEGACY_KEY], a JSON array of {title, url, time}, newest first).
      * Public so the integration can trigger it explicitly; [ensureMigrated]

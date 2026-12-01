@@ -100,6 +100,8 @@ import com.uniqbrowser.privacy.HttpsOnly
 import com.uniqbrowser.privacy.SitePrivacy
 import com.uniqbrowser.privacy.TabLock
 import com.uniqbrowser.stats.AdblockStats
+import com.uniqbrowser.store.BookmarkStore
+import com.uniqbrowser.store.HistoryStore
 import com.uniqbrowser.store.TabSessionStore
 import com.uniqbrowser.sync.SendHistory
 import com.uniqbrowser.sync.SyncWorker
@@ -127,6 +129,8 @@ class BrowserActivity : Activity() {
     // logins and GitHub account.
     private val prefs by lazy { ProfileStore.prefs(this) }
     private val tabSessionStore by lazy { TabSessionStore(this) }
+    private val historyStore: HistoryStore by lazy { HistoryStore(this) }
+    private val bookmarkStore: BookmarkStore by lazy { BookmarkStore(this) }
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var mediaControlReceiver: PlaybackControls.MediaControlReceiver? = null
     private var pendingLockedTabUrl: String? = null
@@ -5120,6 +5124,19 @@ class BrowserActivity : Activity() {
             setPadding(0, dp(6), 0, dp(6))
         }
 
+        // The one Sync entry: everything about sync — on/off, passphrase, Sync now,
+        // last synced, devices — lives on the Sync screen this opens.
+        body.addView(settingsRow(
+            "Sync",
+            if (signedIn && manager != null) {
+                manager.stateText() + " \u00b7 Last synced " + manager.lastSyncedLabel()
+            } else {
+                "Bookmarks, history, tabs and passwords across your devices"
+            }
+        ) {
+            hideOverlay(overlay)
+            showManageSyncPanel()
+        }, LinearLayout.LayoutParams(-1, -2))
 
         val toggleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -5625,48 +5642,21 @@ class BrowserActivity : Activity() {
         showOverlay(overlay)
     }
 
-    private fun loadHistory(): MutableList<HistoryEntry> {
-        val entries = mutableListOf<HistoryEntry>()
-        val raw = prefs.getString(KEY_HISTORY, null) ?: return entries
-        try {
-            val array = JSONArray(raw)
-            for (index in 0 until array.length()) {
-                val item = array.optJSONObject(index) ?: continue
-                val url = item.optString("url")
-                if (url.isBlank()) continue
-                entries.add(HistoryEntry(item.optString("title"), url, item.optLong("time")))
-            }
-        } catch (_: Throwable) {
-            entries.clear()
-        }
-        return entries
-    }
+    private fun loadHistory(): MutableList<HistoryEntry> =
+        historyStore.load().map { HistoryEntry(it.title, it.url, it.time) }.toMutableList()
 
     private fun recordHistory(url: String, title: String) {
         if (!url.startsWith("http://") && !url.startsWith("https://")) return
         try {
-            val entries = loadHistory()
-            entries.removeAll { it.url == url }
             val label = title.ifBlank { Uri.parse(url).host ?: url }
-            entries.add(0, HistoryEntry(label, url, System.currentTimeMillis()))
-            while (entries.size > HISTORY_LIMIT) entries.removeAt(entries.lastIndex)
-            val array = JSONArray()
-            entries.forEach { entry ->
-                array.put(
-                    JSONObject()
-                        .put("title", entry.title)
-                        .put("url", entry.url)
-                        .put("time", entry.time)
-                )
-            }
-            prefs.edit().putString(KEY_HISTORY, array.toString()).apply()
+            historyStore.record(url, label)
             sync?.schedulePush()
         } catch (_: Throwable) {
         }
     }
 
     private fun clearHistory() {
-        prefs.edit().remove(KEY_HISTORY).apply()
+        historyStore.clear()
     }
 
     private fun relativeTime(time: Long): String {
@@ -7704,75 +7694,7 @@ class BrowserActivity : Activity() {
 
         if (manager == null) {
             column.addView(bodyText("Sync is not available in this profile."))
-        } else if (signedIn) {
-            column.addView(sectionLabel("WHAT YOU SYNC"))
-            column.addView(switchRow(
-                "Sync everything",
-                "Master switch for the categories below",
-                manager.syncEverything()
-            ) { enabled ->
-                manager.setSyncEverything(enabled)
-                refreshAccountPage()
-            }, LinearLayout.LayoutParams(-1, -2))
-            val categories = listOf(
-                Triple(BrowserSyncManager.CAT_BOOKMARKS, "Bookmarks", "Saved pages, including deletions"),
-                Triple(BrowserSyncManager.CAT_HISTORY, "History", "Your latest 1,000 pages"),
-                Triple(BrowserSyncManager.CAT_TABS, "Open tabs", "Tabs on your other devices"),
-                Triple(
-                    BrowserSyncManager.CAT_PASSWORDS,
-                    "Passwords & Autofill",
-                    "Encrypted with your sync passphrase"
-                ),
-                Triple(BrowserSyncManager.CAT_SETTINGS, "Settings", "Theme, search engine, ad blocking")
-            )
-            categories.forEach { entry ->
-                column.addView(switchRow(
-                    entry.second,
-                    entry.third,
-                    manager.categoryEnabled(entry.first),
-                    manager.syncEverything()
-                ) { value ->
-                    if (entry.first == BrowserSyncManager.CAT_PASSWORDS && value &&
-                        !manager.hasVaultPassphrase()
-                    ) {
-                        showPassphraseDialog()
-                        return@switchRow
-                    }
-                    if (!manager.setCategoryEnabled(entry.first, value)) {
-                        showPassphraseDialog()
-                    } else {
-                        refreshAccountPage()
-                    }
-                }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-            }
-            column.addView(settingsRow(
-                "Sync passphrase",
-                if (manager.hasVaultPassphrase()) "Unlocked on this device"
-                else "Required before passwords sync"
-            ) { showPassphraseDialog() })
-            column.addView(settingsRow("Sync now", "Last synced " + manager.lastSyncedLabel()) {
-                manager.syncNow()
-                Toast.makeText(this, "Sync started", Toast.LENGTH_SHORT).show()
-                refreshAccountPage()
-            })
-            if (manager.gistUrl().isNotBlank()) {
-                column.addView(settingsRow("View the sync gist on GitHub", "Private to your account") {
-                    openInNewTab(manager.gistUrl())
-                })
-            }
-            val errorText = manager.lastError()
-            if (errorText.isNotBlank()) {
-                column.addView(TextView(this).apply {
-                    text = errorText
-                    textSize = 12f
-                    setTextColor(Color.rgb(217, 48, 37))
-                    setPadding(dp(4), dp(10), dp(4), 0)
-                })
-            }
-            column.addView(settingsRow("Turn off sync", "Keeps this device's data") {
-                confirmSignOut()
-            })
-        } else {
+        } else if (!signedIn) {
             column.addView(sectionLabel("SYNC"))
             column.addView(bodyText(
                 "Sign in with GitHub to sync bookmarks, history, open tabs, settings and an " +
@@ -7926,22 +7848,6 @@ class BrowserActivity : Activity() {
             LinearLayout.LayoutParams(dp(36), dp(36))
         )
         card.addView(header, LinearLayout.LayoutParams(-1, -2))
-
-        val primary = TextView(this).apply {
-            text = if (signedIn) "Manage your GitHub Sync" else "Turn on sync\u2026"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(14), dp(11), dp(14), dp(11))
-            background = rounded(accent, dp(12))
-            isClickable = true
-            setOnClickListener {
-                hideOverlay(overlay)
-                if (signedIn) showManageSyncPanel() else showSignInIntro()
-            }
-        }
-        card.addView(primary, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
 
         card.addView(settingsRow("Passwords & Autofill", "Saved logins and the sync passphrase") {
             hideOverlay(overlay)
@@ -8255,7 +8161,7 @@ class BrowserActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         header.addView(TextView(this).apply {
-            text = "GitHub Sync"
+            text = "Sync"
             textSize = 20f
             setTextColor(fg)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -8295,6 +8201,16 @@ class BrowserActivity : Activity() {
         })
         account.addView(identity, LinearLayout.LayoutParams(0, -2, 1f))
         panel.addView(account, LinearLayout.LayoutParams(-1, -2))
+
+        // The one status line for this screen: state and last sync live here, together
+        // with the passphrase and Sync now button below.
+        panel.addView(TextView(this).apply {
+            text = "End-to-end encrypted — everything is locked on this device with your " +
+                "sync passphrase before it reaches GitHub."
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, dp(6))
+        }, LinearLayout.LayoutParams(-1, -2))
 
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         body.addView(switchRow(
@@ -8344,7 +8260,7 @@ class BrowserActivity : Activity() {
         body.addView(settingsRow(
             "Sync passphrase",
             if (manager.hasVaultPassphrase()) "Unlocked on this device"
-            else "Required before passwords sync"
+            else "Required before anything syncs — if lost, synced data cannot be read"
         ) {
             hideOverlay(overlay)
             showPassphraseDialog()
@@ -8405,10 +8321,11 @@ class BrowserActivity : Activity() {
         column.addView(input, LinearLayout.LayoutParams(-1, -2))
         column.addView(TextView(this).apply {
             text = if (manager.hasRemoteVault()) {
-                "Enter the passphrase already used for this account's vault."
+                "Enter the passphrase already used for this account."
             } else {
-                "Choose a passphrase. It encrypts passwords on this device before upload and " +
-                    "is never sent to GitHub. Losing it means the encrypted vault cannot be read."
+                "Choose a passphrase. It encrypts bookmarks, history, tabs, settings and " +
+                    "passwords on this device before upload and is never sent to GitHub. " +
+                    "Losing it means the encrypted sync data cannot be read."
             }
             textSize = 12f
             setTextColor(muted)
@@ -8416,7 +8333,7 @@ class BrowserActivity : Activity() {
         }, LinearLayout.LayoutParams(-1, -2))
         AlertDialog.Builder(this)
             .setTitle(
-                if (manager.hasRemoteVault()) "Unlock passwords" else "Set sync passphrase"
+                if (manager.hasRemoteVault()) "Unlock sync" else "Set sync passphrase"
             )
             .setView(column)
             .setPositiveButton("Save") { _, _ ->
@@ -8427,7 +8344,7 @@ class BrowserActivity : Activity() {
                     Toast.makeText(this, problem, Toast.LENGTH_LONG).show()
                     showPassphraseDialog()
                 } else {
-                    Toast.makeText(this, "Passwords will sync encrypted", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Sync passphrase saved", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -8895,10 +8812,6 @@ class BrowserActivity : Activity() {
             labels.add("Send to your devices")
             actions.add { showSendTabPanel(url, current?.title.orEmpty()) }
         }
-        if (signedIn) {
-            labels.add("Manage GitHub Sync")
-            actions.add { showManageSyncPanel() }
-        }
         if (labels.isEmpty()) return
         AlertDialog.Builder(this)
             .setTitle(displayUrl(url).ifBlank { "Page" })
@@ -9058,47 +8971,38 @@ class BrowserActivity : Activity() {
 
     // ------------------------------------------------------------ saved pages
 
-    private fun loadSavedPages(key: String): MutableList<SavedPage> {
-        val entries = mutableListOf<SavedPage>()
-        val raw = prefs.getString(key, null) ?: return entries
-        try {
-            val array = JSONArray(raw)
-            for (index in 0 until array.length()) {
-                val item = array.optJSONObject(index) ?: continue
-                val url = item.optString("url")
-                if (url.isBlank()) continue
-                val time = item.optLong("time")
-                entries.add(
-                    SavedPage(
-                        title = item.optString("title"),
-                        url = url,
-                        time = time,
-                        id = item.optString("id").ifBlank { "bm_" + url.hashCode().toString(16) },
-                        updatedAt = item.optLong("updatedAt").takeIf { it > 0L } ?: time,
-                        deleted = item.optBoolean("deleted")
-                    )
-                )
-            }
-        } catch (_: Throwable) {
-            entries.clear()
-        }
-        return entries
-    }
+    private fun savedKind(key: String): String =
+        if (key == KEY_READING_LIST) BookmarkStore.Kind.READING_LIST
+        else BookmarkStore.Kind.BOOKMARK
+
+    private fun loadSavedPages(key: String): MutableList<SavedPage> =
+        bookmarkStore.load(savedKind(key)).map { entry ->
+            SavedPage(
+                title = entry.title,
+                url = entry.url,
+                time = entry.time,
+                id = entry.id,
+                updatedAt = entry.updatedAt,
+                deleted = entry.deleted
+            )
+        }.toMutableList()
 
     private fun saveSavedPages(key: String, entries: List<SavedPage>) {
-        val array = JSONArray()
-        entries.forEach { entry ->
-            array.put(
-                JSONObject()
-                    .put("title", entry.title)
-                    .put("url", entry.url)
-                    .put("time", entry.time)
-                    .put("id", entry.id.ifBlank { "bm_" + entry.url.hashCode().toString(16) })
-                    .put("updatedAt", if (entry.updatedAt > 0L) entry.updatedAt else entry.time)
-                    .put("deleted", entry.deleted)
-            )
-        }
-        prefs.edit().putString(key, array.toString()).apply()
+        bookmarkStore.replace(
+            savedKind(key),
+            entries.mapIndexed { index, entry ->
+                BookmarkStore.SavedPageEntry(
+                    id = entry.id.ifBlank { "bm_" + entry.url.hashCode().toString(16) },
+                    title = entry.title,
+                    url = entry.url,
+                    time = entry.time,
+                    updatedAt = if (entry.updatedAt > 0L) entry.updatedAt else entry.time,
+                    deleted = entry.deleted,
+                    kind = savedKind(key),
+                    position = index
+                )
+            }
+        )
     }
 
     private fun liveSavedPages(key: String): List<SavedPage> =

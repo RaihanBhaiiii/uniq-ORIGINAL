@@ -8,14 +8,13 @@ import android.os.Looper
 import android.text.format.DateUtils
 import android.util.Base64
 import com.uniqbrowser.SecureStore
+import com.uniqbrowser.store.BookmarkStore
+import com.uniqbrowser.store.HistoryStore
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
-import java.util.TimeZone
 import java.util.UUID
 import kotlin.concurrent.thread
 
@@ -79,6 +78,11 @@ class BrowserSyncManager(
     private var pushRunnable: Runnable? = null
     private var lastPushedAt = 0L
 
+    // The SQLite stores are the source of truth for history and bookmarks (1.5 switch):
+    // sync reads and writes them, and so does BrowserActivity, so the two can never drift.
+    private val historyStore: HistoryStore by lazy { HistoryStore(context) }
+    private val bookmarkStore: BookmarkStore by lazy { BookmarkStore(context) }
+
     // ------------------------------------------------------------------ account
 
     fun isSignedIn(): Boolean = token().isNotBlank()
@@ -98,6 +102,8 @@ class BrowserSyncManager(
     fun stateText(): String = when {
         !isSignedIn() -> "Not signed in"
         !syncEverything() -> "Sync paused"
+        syncPassphrase() == null && prefs.getBoolean(KEY_V2_REMOTE, false) -> "Sync is locked"
+        syncPassphrase() == null -> "Set a sync passphrase"
         busy -> "Syncing..."
         errorText.isNotBlank() -> "Error"
         else -> "Sync is on"
@@ -176,7 +182,7 @@ class BrowserSyncManager(
         prefs.getBoolean(categoryKey(name), name != CAT_PASSWORDS)
 
     fun setCategoryEnabled(name: String, enabled: Boolean): Boolean {
-        if (name == CAT_PASSWORDS && enabled && vaultPassphrase == null) return false
+        if (name == CAT_PASSWORDS && enabled && syncPassphrase() == null) return false
         prefs.edit().putBoolean(categoryKey(name), enabled).apply()
         publish()
         if (enabled) {
@@ -186,12 +192,29 @@ class BrowserSyncManager(
         return true
     }
 
-    fun hasVaultPassphrase(): Boolean = vaultPassphrase != null
+    fun hasVaultPassphrase(): Boolean = syncPassphrase() != null
+
+    /**
+     * The sync passphrase for this device: in memory while the app runs, or unsealed
+     * from the Keystore-sealed copy saved when it was set, so background sync keeps
+     * working after a restart without asking again. The passphrase itself is never
+     * stored in plaintext and never uploaded. Null when no passphrase has been set
+     * on this device, or when the user locked the vault.
+     */
+    fun syncPassphrase(): String? {
+        vaultPassphrase?.let { return it }
+        val sealed = prefs.getString(KEY_PASSPHRASE_SEALED, "").orEmpty()
+        if (sealed.isBlank()) return null
+        return SecureStore.open(sealed)?.takeIf { it.isNotBlank() }?.also { vaultPassphrase = it }
+    }
 
     fun hasRemoteVault(): Boolean = prefs.getString(KEY_VAULT, "").orEmpty().isNotBlank()
 
     fun lockVault() {
         vaultPassphrase = null
+        // Dropping the sealed copy stops background sync too: a locked vault must stay
+        // locked until the passphrase is entered again, on this device as well.
+        prefs.edit().remove(KEY_PASSPHRASE_SEALED).apply()
         publish()
     }
 
@@ -205,7 +228,7 @@ class BrowserSyncManager(
      * locked and there is therefore no passphrase to wrap.
      */
     fun createRecoveryCode(): String {
-        val passphrase = vaultPassphrase ?: return ""
+        val passphrase = syncPassphrase() ?: return ""
         val code = newRecoveryCode()
         val wrapped = SyncCrypto.encrypt(passphrase, code) ?: return ""
         if (wrapped.isBlank()) return ""
@@ -220,14 +243,19 @@ class BrowserSyncManager(
         val wrapped = prefs.getString(KEY_RECOVERY, "").orEmpty().ifBlank {
             parseObject(prefs.getString(KEY_REMOTE_SNAPSHOT, null))
                 ?.optString("recoveryWrap").orEmpty()
+        }.ifBlank {
+            parseObject(prefs.getString(KEY_V2_MANIFEST, null))
+                ?.optString("recoveryWrap").orEmpty()
         }
         if (wrapped.isBlank()) return false
         val passphrase = SyncCrypto.decrypt(wrapped, normalizeRecoveryCode(code)) ?: return false
         vaultPassphrase = passphrase
-        prefs.edit()
+        val editor = prefs.edit()
             .putString(KEY_RECOVERY, wrapped)
             .putBoolean(categoryKey(CAT_PASSWORDS), true)
-            .apply()
+        val sealed = SecureStore.seal(passphrase)
+        if (sealed.isNotBlank()) editor.putString(KEY_PASSPHRASE_SEALED, sealed)
+        editor.apply()
         publish()
         pullNow()
         return true
@@ -262,7 +290,9 @@ class BrowserSyncManager(
         error = errorText
     )
 
-    // A wrong passphrase is detected by trying to decrypt the vault already on the account.
+    // A wrong passphrase is detected by trying to decrypt what the account already holds:
+    // the password vault, then every other encrypted collection cached from the last pull.
+    // Nothing is merged or uploaded until a passphrase proves it can open the account's data.
     fun setPassphrase(passphrase: String, callback: (String?) -> Unit) {
         if (passphrase.length < 6) {
             callback("Use at least 6 characters.")
@@ -273,16 +303,38 @@ class BrowserSyncManager(
             callback("That passphrase does not unlock the vault on this account.")
             return
         }
+        if (!remoteDecryptsWith(passphrase)) {
+            callback("That passphrase does not unlock the sync data on this account.")
+            return
+        }
         vaultPassphrase = passphrase
         // A recovery code wraps the passphrase it was made for, so a new passphrase makes the
         // old code useless. Drop it rather than leave a wrapper that cannot be opened.
-        prefs.edit()
+        val editor = prefs.edit()
             .putBoolean(categoryKey(CAT_PASSWORDS), true)
             .remove(KEY_RECOVERY)
-            .apply()
+        // The passphrase is sealed with the Android Keystore key (same as the GitHub token),
+        // so background sync can still decrypt after a restart. It is never stored in
+        // plaintext and never uploaded; locking the vault removes this copy.
+        val sealed = SecureStore.seal(passphrase)
+        if (sealed.isNotBlank()) editor.putString(KEY_PASSPHRASE_SEALED, sealed)
+        editor.apply()
+        errorText = ""
         publish()
+        pullNow()
         schedulePush()
         callback(null)
+    }
+
+    /** True when [passphrase] opens every encrypted collection cached from the account. */
+    private fun remoteDecryptsWith(passphrase: String): Boolean {
+        val files = parseObject(prefs.getString(KEY_V2_FILES, null)) ?: return true
+        for (name in V2_COLLECTION_FILES) {
+            val blob = files.optString(name)
+            if (blob.isBlank()) continue
+            if (SyncCrypto.decrypt(blob, passphrase) == null) return false
+        }
+        return true
     }
 
     fun markSettingsChanged() {
@@ -468,13 +520,26 @@ class BrowserSyncManager(
         val gistId = prefs.getString(KEY_GIST, "").orEmpty()
         if (token.isNotBlank() && gistId.isNotBlank()) {
             markDeviceRemoved(deviceId())
-            val payload = buildPayload().toString()
-            thread(name = "uniq-sync-signout") {
-                try {
-                    GitHubClient.updateGist(token, gistId, payload)
-                } catch (_: Throwable) {
+            val passphrase = syncPassphrase()
+            if (passphrase != null) {
+                thread(name = "uniq-sync-signout") {
+                    try {
+                        val remoteFiles = try {
+                            GitHubClient.getGistFiles(token, gistId)
+                        } catch (_: Throwable) {
+                            emptyMap()
+                        }
+                        GitHubClient.updateGistFiles(
+                            token,
+                            gistId,
+                            buildV2Files(passphrase, remoteFiles)
+                        )
+                    } catch (_: Throwable) {
+                    }
                 }
             }
+            // Without a passphrase the tombstone cannot be pushed; the device ages out
+            // of the list on its own instead (see pruneDevices).
         }
         clearLocalAccount()
     }
@@ -488,6 +553,12 @@ class BrowserSyncManager(
             .remove(KEY_AVATAR)
             .remove(KEY_GIST)
             .remove(KEY_GIST_URL)
+            .remove(KEY_PASSPHRASE_SEALED)
+            .remove(KEY_V2_MIGRATED)
+            .remove(KEY_V2_FILES)
+            .remove(KEY_V2_MANIFEST)
+            .remove(KEY_V2_REMOTE)
+            .remove(KEY_REMOTE_DEVICE_TABS)
             .apply()
         vaultPassphrase = null
         errorText = ""
@@ -547,8 +618,19 @@ class BrowserSyncManager(
                 .putString(KEY_GIST_URL, gist.htmlUrl)
                 .apply()
             try {
-                val payload = GitHubClient.getGist(token, gist.id)
-                if (payload.content.isNotBlank()) mergeRemote(JSONObject(payload.content))
+                val files = GitHubClient.getGistFiles(token, gist.id)
+                adoptRemoteFiles(files)
+                if (!files.containsKey(V2_MANIFEST_FILE) &&
+                    files.containsKey(GitHubClient.SYNC_FILE)
+                ) {
+                    // A legacy plaintext gist: its data merges in plain sight (no passphrase
+                    // needed to read it) and is re-uploaded encrypted on the next push, once
+                    // a passphrase is set. The plaintext file is deleted by that push.
+                    val legacy = files[GitHubClient.SYNC_FILE].orEmpty()
+                    if (legacy.isNotBlank()) mergeRemote(JSONObject(legacy))
+                    seedDeviceTabsFromLegacy()
+                    prefs.edit().putBoolean(KEY_V2_MIGRATED, true).apply()
+                }
             } catch (_: Throwable) {
             }
             pushInternal(force = true)
@@ -592,10 +674,22 @@ class BrowserSyncManager(
         if (stored.isNotBlank()) {
             return GistRef(stored, prefs.getString(KEY_GIST_URL, "").orEmpty())
         }
-        val found = GitHubClient.findSyncGist(token)
-        if (found != null) return found
-        return GitHubClient.createGist(token, buildPayload().toString())
+        // An existing account may already hold a v2 gist (manifest) or a legacy v1 gist.
+        GitHubClient.findGistWithFile(token, V2_MANIFEST_FILE)?.let { return it }
+        GitHubClient.findGistWithFile(token, GitHubClient.SYNC_FILE)?.let { return it }
+        return GitHubClient.createGistWithFiles(
+            token,
+            mapOf(V2_MANIFEST_FILE to emptyManifestJson())
+        )
     }
+
+    /** A manifest with no collections yet — the collections appear on the first push. */
+    private fun emptyManifestJson(): String = JSONObject()
+        .put("schemaVersion", 2)
+        .put("deviceId", deviceId())
+        .put("updatedAt", JSONObject())
+        .put("devices", JSONArray())
+        .toString()
 
     fun pullNow() {
         if (!isSignedIn() || !syncEverything() || busy) return
@@ -607,13 +701,41 @@ class BrowserSyncManager(
         publish()
         thread(name = "uniq-sync-pull") {
             try {
-                val gist = GitHubClient.getGist(token, gistId)
-                val remote = if (gist.content.isBlank()) JSONObject() else JSONObject(gist.content)
-                val received = mergeRemote(remote)
-                prefs.edit()
-                    .putLong(KEY_LAST_SYNCED, System.currentTimeMillis())
-                    .putInt(KEY_REMOTE_BYTES, gist.content.toByteArray(Charsets.UTF_8).size)
-                    .apply()
+                val files = GitHubClient.getGistFiles(token, gistId)
+                val passphrase = syncPassphrase()
+                if (passphrase == null) {
+                    // Remember what the account holds so a passphrase entered later can be
+                    // checked against it — but merge nothing until this device can decrypt.
+                    adoptRemoteFiles(files)
+                    errorText = if (files.containsKey(V2_MANIFEST_FILE)) {
+                        "Sync is locked — enter your sync passphrase to resume."
+                    } else {
+                        "Set a sync passphrase to start encrypted sync."
+                    }
+                    busy = false
+                    publish()
+                    return@thread
+                }
+                val received: List<ReceivedTab>
+                if (files.containsKey(V2_MANIFEST_FILE)) {
+                    received = mergeRemoteV2(files, passphrase)
+                    prefs.edit()
+                        .putLong(KEY_LAST_SYNCED, System.currentTimeMillis())
+                        .putInt(
+                            KEY_REMOTE_BYTES,
+                            files.values.sumOf { it.toByteArray(Charsets.UTF_8).size }
+                        )
+                        .apply()
+                } else if (files.containsKey(GitHubClient.SYNC_FILE)) {
+                    migrateV1ToV2(files)
+                    received = emptyList()
+                    // The merged data goes up encrypted on the next push.
+                    schedulePush()
+                } else {
+                    // Nothing on the account yet: the first sync uploads this device's data.
+                    received = emptyList()
+                    schedulePush()
+                }
                 busy = false
                 main.post {
                     listener.onSyncStateChanged()
@@ -624,7 +746,11 @@ class BrowserSyncManager(
                     prefs.edit().remove(KEY_GIST).apply()
                 }
                 busy = false
-                errorText = describe(t)
+                errorText = when (t) {
+                    is WrongPassphraseException ->
+                        "Wrong passphrase — sync is paused. Enter the right passphrase to resume."
+                    else -> describe(t)
+                }
                 publish()
             }
         }
@@ -661,18 +787,42 @@ class BrowserSyncManager(
             schedulePush()
             return
         }
+        val passphrase = syncPassphrase()
+        if (passphrase == null) {
+            errorText = if (prefs.getBoolean(KEY_V2_REMOTE, false)) {
+                "Sync is locked — enter your sync passphrase to resume."
+            } else {
+                "Set a sync passphrase to start encrypted sync."
+            }
+            publish()
+            return
+        }
         busy = true
         errorText = ""
         publish()
         thread(name = "uniq-sync-push") {
             try {
-                val payload = buildPayload().toString()
-                GitHubClient.updateGist(token, gistId, payload)
+                val remoteFiles = try {
+                    GitHubClient.getGistFiles(token, gistId)
+                } catch (_: Throwable) {
+                    emptyMap()
+                }
+                val files = buildV2Files(passphrase, remoteFiles)
+                GitHubClient.updateGistFiles(token, gistId, files)
                 lastPushedAt = System.currentTimeMillis()
+                val stored = JSONObject()
+                files.forEach { (name, content) ->
+                    if (content != null && name in V2_COLLECTION_FILES) stored.put(name, content)
+                }
                 prefs.edit()
                     .putLong(KEY_LAST_SYNCED, lastPushedAt)
                     .putLong(KEY_LAST_PUSH_AT, lastPushedAt)
-                    .putInt(KEY_PAYLOAD_BYTES, payload.toByteArray(Charsets.UTF_8).size)
+                    .putInt(
+                        KEY_PAYLOAD_BYTES,
+                        files.values.sumOf { it?.toByteArray(Charsets.UTF_8)?.size ?: 0 }
+                    )
+                    .putString(KEY_V2_FILES, stored.toString())
+                    .putBoolean(KEY_V2_MIGRATED, true)
                     .apply()
                 busy = false
                 publish()
@@ -706,89 +856,39 @@ class BrowserSyncManager(
 
     // ---------------------------------------------------------------- payload
 
-    private fun buildPayload(): JSONObject {
-        val remote = parseObject(prefs.getString(KEY_REMOTE_SNAPSHOT, null))
-        val payload = JSONObject()
-        payload.put(
-            "meta",
-            JSONObject()
-                .put("schemaVersion", 1)
-                .put("lastSyncedAt", isoNow())
-                .put("deviceId", deviceId())
-        )
-        payload.put(
-            "bookmarks",
-            if (categoryEnabled(CAT_BOOKMARKS)) readBookmarks()
-            else remote?.optJSONArray("bookmarks") ?: JSONArray()
-        )
-        payload.put(
-            "history",
-            if (categoryEnabled(CAT_HISTORY)) localHistoryArray()
-            else remote?.optJSONArray("history") ?: JSONArray()
-        )
-        payload.put("devices", buildDevices())
-        payload.put(
-            "sharedTabs",
-            if (categoryEnabled(CAT_TABS)) mergedSharedTabs(remote?.optJSONArray("sharedTabs"))
-            else remote?.optJSONArray("sharedTabs") ?: JSONArray()
-        )
-        payload.put(
-            "settings",
-            if (categoryEnabled(CAT_SETTINGS)) localSettings()
-            else remote?.optJSONObject("settings") ?: JSONObject()
-        )
-        payload.put("encryptedVault", vaultForPush(remote))
-        // The passphrase wrapped under the account's recovery code, so a device that still has
-        // the code can unlock the vault without ever knowing the passphrase.
-        payload.put("recoveryWrap", prefs.getString(KEY_RECOVERY, "").orEmpty())
-        return payload
-    }
-
-    private fun vaultForPush(remote: JSONObject?): Any {
-        val existing = remote?.opt("encryptedVault") ?: ""
-        if (!categoryEnabled(CAT_PASSWORDS)) return existing
-        val passphrase = vaultPassphrase ?: return existing
-        val vault = JSONObject()
-            .put("passwords", passwordsForPush())
-            .put("autofill", parseArray(prefs.getString(KEY_AUTOFILL, null)))
-        return SyncCrypto.encrypt(vault.toString(), passphrase) ?: existing
-    }
+    /** The password vault as plaintext JSON — encrypted by the caller before it leaves the device. */
+    private fun vaultJson(): JSONObject = JSONObject()
+        .put("passwords", passwordsForPush())
+        .put("autofill", parseArray(prefs.getString(KEY_AUTOFILL, null)))
 
     private fun readBookmarks(): JSONArray {
-        val array = parseArray(prefs.getString(KEY_BOOKMARKS, null))
-        var changed = false
-        for (index in 0 until array.length()) {
-            val item = array.optJSONObject(index) ?: continue
-            if (item.optString("id").isBlank()) {
-                item.put("id", stableId("bm", item.optString("url") + index))
-                changed = true
-            }
-            if (item.optLong("updatedAt") <= 0L) {
-                item.put("updatedAt", item.optLong("time", System.currentTimeMillis()))
-                changed = true
-            }
-            if (!item.has("deleted")) item.put("deleted", false)
-            if (!item.has("parentId")) item.put("parentId", "")
-            if (!item.has("isFolder")) item.put("isFolder", false)
+        val array = JSONArray()
+        bookmarkStore.load(BookmarkStore.Kind.BOOKMARK).forEach { entry ->
+            array.put(
+                JSONObject()
+                    .put("id", entry.id.ifBlank { "bm_" + entry.url.hashCode().toString(16) })
+                    .put("title", entry.title)
+                    .put("url", entry.url)
+                    .put("time", entry.time)
+                    .put("updatedAt", if (entry.updatedAt > 0L) entry.updatedAt else entry.time)
+                    .put("deleted", entry.deleted)
+                    .put("parentId", "")
+                    .put("isFolder", false)
+            )
         }
-        if (changed) prefs.edit().putString(KEY_BOOKMARKS, array.toString()).apply()
         return array
     }
 
     private fun localHistoryArray(): JSONArray {
         val result = JSONArray()
-        val local = parseArray(prefs.getString(KEY_HISTORY, null))
-        for (index in 0 until local.length()) {
-            val item = local.optJSONObject(index) ?: continue
-            val url = item.optString("url")
-            if (url.isBlank()) continue
+        historyStore.load().forEach { entry ->
             result.put(
                 JSONObject()
-                    .put("id", stableId("h", url))
-                    .put("url", url)
-                    .put("title", item.optString("title"))
-                    .put("visitedAt", item.optLong("time"))
-                    .put("visitCount", 1)
+                    .put("id", stableId("h", entry.url))
+                    .put("url", entry.url)
+                    .put("title", entry.title)
+                    .put("visitedAt", entry.time)
+                    .put("visitCount", entry.visitCount)
             )
         }
         return result
@@ -812,7 +912,24 @@ class BrowserSyncManager(
             )
     }
 
-    private fun buildDevices(): JSONObject {
+    // ------------------------------------------------------------------ v2 envelope
+    //
+    // One private gist, one encrypted file per collection, plus a plaintext manifest.
+    // The manifest holds versions, per-collection updatedAt and the device registry —
+    // never browsing data. Every collection file is SyncCrypto ciphertext (PBKDF2 +
+    // AES-GCM under the user's sync passphrase), so GitHub only ever sees opaque blobs.
+
+    private fun collectionEnabled(file: String): Boolean = when (file) {
+        V2_BOOKMARKS_FILE -> categoryEnabled(CAT_BOOKMARKS)
+        V2_HISTORY_FILE -> categoryEnabled(CAT_HISTORY)
+        V2_TABS_FILE -> categoryEnabled(CAT_TABS)
+        V2_SETTINGS_FILE -> categoryEnabled(CAT_SETTINGS)
+        V2_PASSWORDS_FILE -> categoryEnabled(CAT_PASSWORDS)
+        else -> false
+    }
+
+    /** The device registry for the manifest: id, name, platform, last active, tombstones. */
+    private fun buildManifestDevices(): JSONObject {
         val merged = pruneDevices(parseObject(prefs.getString(KEY_REMOTE_DEVICES, null)) ?: JSONObject())
         val own = merged.optJSONObject(deviceId())
         // A tombstone for this device must survive the heartbeat, otherwise the next push
@@ -821,14 +938,248 @@ class BrowserSyncManager(
             merged.put(
                 deviceId(),
                 JSONObject()
+                    .put("id", deviceId())
                     .put("deviceName", deviceName())
                     .put("platform", platformName())
                     .put("lastActiveAt", System.currentTimeMillis())
-                    .put("openTabs", openTabsJson())
             )
         }
         prefs.edit().putString(KEY_REMOTE_DEVICES, merged.toString()).apply()
         return merged
+    }
+
+    /**
+     * The files for one v2 push. A collection that is switched off is not re-uploaded:
+     * the remote ciphertext is carried forward untouched, so turning a category off
+     * never deletes another device's data. A failed encryption never deletes the
+     * remote copy either — the remote blob is kept instead.
+     */
+    private fun buildV2Files(passphrase: String, remoteFiles: Map<String, String>): Map<String, String?> {
+        val result = LinkedHashMap<String, String?>()
+        val remoteManifest = parseObject(remoteFiles[V2_MANIFEST_FILE])
+        val remoteUpdated = remoteManifest?.optJSONObject("updatedAt")
+        val updatedAt = JSONObject()
+
+        val plainCollections = mapOf(
+            V2_BOOKMARKS_FILE to
+                (if (categoryEnabled(CAT_BOOKMARKS)) readBookmarks().toString() else null),
+            V2_HISTORY_FILE to
+                (if (categoryEnabled(CAT_HISTORY)) localHistoryArray().toString() else null),
+            V2_SETTINGS_FILE to
+                (if (categoryEnabled(CAT_SETTINGS)) localSettings().toString() else null)
+        )
+        val collectionCategory = mapOf(
+            V2_BOOKMARKS_FILE to CAT_BOOKMARKS,
+            V2_HISTORY_FILE to CAT_HISTORY,
+            V2_SETTINGS_FILE to CAT_SETTINGS
+        )
+        for ((name, plain) in plainCollections) {
+            val category = collectionCategory.getValue(name)
+            if (plain != null) {
+                val encrypted = SyncCrypto.encrypt(plain, passphrase) ?: remoteFiles[name]
+                if (encrypted != null) result[name] = encrypted
+                updatedAt.put(category, System.currentTimeMillis())
+            } else if (remoteFiles[name] != null) {
+                result[name] = remoteFiles[name]
+                remoteUpdated?.optLong(category)?.let { updatedAt.put(category, it) }
+            }
+        }
+        if (categoryEnabled(CAT_TABS)) {
+            val encrypted = SyncCrypto.encrypt(
+                tabsFileJson(passphrase, remoteFiles).toString(),
+                passphrase
+            ) ?: remoteFiles[V2_TABS_FILE]
+            if (encrypted != null) result[V2_TABS_FILE] = encrypted
+            updatedAt.put(CAT_TABS, System.currentTimeMillis())
+        } else if (remoteFiles[V2_TABS_FILE] != null) {
+            result[V2_TABS_FILE] = remoteFiles[V2_TABS_FILE]
+            remoteUpdated?.optLong(CAT_TABS)?.let { updatedAt.put(CAT_TABS, it) }
+        }
+        if (categoryEnabled(CAT_PASSWORDS)) {
+            val encrypted = SyncCrypto.encrypt(vaultJson().toString(), passphrase)
+                ?: remoteFiles[V2_PASSWORDS_FILE]
+            if (encrypted != null) result[V2_PASSWORDS_FILE] = encrypted
+            updatedAt.put(CAT_PASSWORDS, System.currentTimeMillis())
+        } else if (remoteFiles[V2_PASSWORDS_FILE] != null) {
+            result[V2_PASSWORDS_FILE] = remoteFiles[V2_PASSWORDS_FILE]
+            remoteUpdated?.optLong(CAT_PASSWORDS)?.let { updatedAt.put(CAT_PASSWORDS, it) }
+        }
+
+        val devices = buildManifestDevices()
+        val devicesArray = JSONArray()
+        val keys = devices.keys()
+        while (keys.hasNext()) {
+            val id = keys.next()
+            devices.optJSONObject(id)?.let { devicesArray.put(it) }
+        }
+        result[V2_MANIFEST_FILE] = JSONObject()
+            .put("schemaVersion", 2)
+            .put("deviceId", deviceId())
+            .put("updatedAt", updatedAt)
+            .put("devices", devicesArray)
+            // The recovery wrapper is ciphertext under a code only the user holds, so
+            // it is safe in the plaintext manifest — and it must live here, or a new
+            // device could never offer "unlock with recovery code". Never blank a
+            // wrapper this device did not create.
+            .put(
+                "recoveryWrap",
+                prefs.getString(KEY_RECOVERY, "").orEmpty()
+                    .ifBlank { remoteManifest?.optString("recoveryWrap").orEmpty() }
+            )
+            .toString()
+
+        // The legacy plaintext file goes away once its data lives in the encrypted files.
+        if (prefs.getBoolean(KEY_V2_MIGRATED, false) &&
+            remoteFiles.containsKey(GitHubClient.SYNC_FILE)
+        ) {
+            result[GitHubClient.SYNC_FILE] = null
+        }
+        return result
+    }
+
+    /** The tabs file: every device's open tabs (keyed by device id) plus shared tabs. */
+    private fun tabsFileJson(passphrase: String, remoteFiles: Map<String, String>): JSONObject {
+        val devices = JSONObject()
+        // Other devices' open tabs survive our push: carry them forward from the remote
+        // copy and from the last pull.
+        remoteFiles[V2_TABS_FILE]?.let { blob ->
+            SyncCrypto.decrypt(blob, passphrase)?.let { plain ->
+                parseObject(plain)?.optJSONObject("devices")?.let { remoteDevices ->
+                    val keys = remoteDevices.keys()
+                    while (keys.hasNext()) {
+                        val id = keys.next()
+                        if (id != deviceId()) devices.put(id, remoteDevices.optJSONObject(id))
+                    }
+                }
+            }
+        }
+        parseObject(prefs.getString(KEY_REMOTE_DEVICE_TABS, null))?.let { known ->
+            val keys = known.keys()
+            while (keys.hasNext()) {
+                val id = keys.next()
+                if (id != deviceId() && !devices.has(id)) {
+                    devices.put(id, JSONObject().put("openTabs", known.optJSONArray(id)))
+                }
+            }
+        }
+        devices.put(deviceId(), JSONObject().put("openTabs", openTabsJson()))
+        return JSONObject()
+            .put("devices", devices)
+            .put("sharedTabs", mergedSharedTabs(remoteSharedTabs(passphrase, remoteFiles)))
+    }
+
+    private fun remoteSharedTabs(passphrase: String, remoteFiles: Map<String, String>): JSONArray? {
+        val blob = remoteFiles[V2_TABS_FILE] ?: return null
+        val plain = SyncCrypto.decrypt(blob, passphrase) ?: return null
+        return parseObject(plain)?.optJSONArray("sharedTabs")
+    }
+
+    /** Remembers what the account holds (without decrypting) so a passphrase entered
+     * later can be checked against it, and so disabled categories survive the next push. */
+    private fun adoptRemoteFiles(files: Map<String, String>) {
+        val hasV2 = files.containsKey(V2_MANIFEST_FILE)
+        prefs.edit().putBoolean(KEY_V2_REMOTE, hasV2).apply()
+        if (!hasV2) return
+        val stored = JSONObject()
+        for (name in V2_COLLECTION_FILES) {
+            files[name]?.let { stored.put(name, it) }
+        }
+        prefs.edit().putString(KEY_V2_FILES, stored.toString()).apply()
+    }
+
+    /**
+     * Merges a v2 pull. Every enabled collection is decrypted BEFORE any of them is
+     * merged: a wrong passphrase aborts the whole pull, so bad credentials can never
+     * clobber local data. Returns tabs sent to this device.
+     */
+    private fun mergeRemoteV2(files: Map<String, String>, passphrase: String): List<ReceivedTab> {
+        adoptRemoteFiles(files)
+        val manifest = parseObject(files[V2_MANIFEST_FILE])
+        if (manifest != null) {
+            prefs.edit().putString(KEY_V2_MANIFEST, manifest.toString()).apply()
+            mergeManifestDevices(manifest.optJSONArray("devices"))
+            // Keep the account's recovery wrapper, so a device that still has the code
+            // can unlock the vault without ever knowing the passphrase.
+            val recoveryWrap = manifest.optString("recoveryWrap")
+            if (recoveryWrap.isNotBlank() &&
+                prefs.getString(KEY_RECOVERY, "").orEmpty().isBlank()
+            ) {
+                prefs.edit().putString(KEY_RECOVERY, recoveryWrap).apply()
+            }
+        }
+        val decrypted = HashMap<String, String>()
+        for (name in V2_COLLECTION_FILES) {
+            val blob = files[name] ?: continue
+            if (!collectionEnabled(name)) continue
+            decrypted[name] = SyncCrypto.decrypt(blob, passphrase)
+                ?: throw WrongPassphraseException()
+        }
+        decrypted[V2_BOOKMARKS_FILE]?.let { mergeBookmarks(parseArray(it)) }
+        decrypted[V2_HISTORY_FILE]?.let { mergeHistory(parseArray(it)) }
+        var received: List<ReceivedTab> = emptyList()
+        decrypted[V2_TABS_FILE]?.let { received = mergeTabsFile(JSONObject(it)) }
+        decrypted[V2_SETTINGS_FILE]?.let { mergeSettings(JSONObject(it)) }
+        files[V2_PASSWORDS_FILE]?.let { blob ->
+            if (collectionEnabled(CAT_PASSWORDS)) mergeVault(blob)
+        }
+        return received
+    }
+
+    private fun mergeManifestDevices(array: JSONArray?) {
+        if (array == null) return
+        val devices = JSONObject()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val id = item.optString("id")
+            if (id.isBlank()) continue
+            devices.put(id, item)
+        }
+        mergeDevices(devices)
+    }
+
+    private fun mergeTabsFile(root: JSONObject): List<ReceivedTab> {
+        val devices = root.optJSONObject("devices")
+        val tabsByDevice = JSONObject()
+        if (devices != null) {
+            val keys = devices.keys()
+            while (keys.hasNext()) {
+                val id = keys.next()
+                val entry = devices.optJSONObject(id) ?: continue
+                tabsByDevice.put(id, entry.optJSONArray("openTabs") ?: JSONArray())
+            }
+        }
+        prefs.edit().putString(KEY_REMOTE_DEVICE_TABS, tabsByDevice.toString()).apply()
+        return mergeSharedTabs(root.optJSONArray("sharedTabs"))
+    }
+
+    /** One-time v1 -> v2 migration: the plaintext file merges in, then the next push
+     * re-uploads everything encrypted and deletes the plaintext file. */
+    private fun migrateV1ToV2(files: Map<String, String>) {
+        val legacy = files[GitHubClient.SYNC_FILE].orEmpty()
+        if (legacy.isNotBlank()) {
+            try {
+                mergeRemote(JSONObject(legacy))
+            } catch (_: Throwable) {
+                // A corrupt legacy file must not wipe local data: leave everything as
+                // it is and try again on the next pull.
+                return
+            }
+            seedDeviceTabsFromLegacy()
+        }
+        prefs.edit().putBoolean(KEY_V2_MIGRATED, true).apply()
+    }
+
+    /** Carries the legacy devices' open tabs into the v2 per-device tab store. */
+    private fun seedDeviceTabsFromLegacy() {
+        val devices = parseObject(prefs.getString(KEY_REMOTE_DEVICES, null)) ?: return
+        val tabs = JSONObject()
+        val keys = devices.keys()
+        while (keys.hasNext()) {
+            val id = keys.next()
+            val entry = devices.optJSONObject(id) ?: continue
+            entry.optJSONArray("openTabs")?.let { tabs.put(id, it) }
+        }
+        prefs.edit().putString(KEY_REMOTE_DEVICE_TABS, tabs.toString()).apply()
     }
 
     // Removed devices are kept as tombstones for a while so the removal reaches devices that
@@ -973,25 +1324,36 @@ class BrowserSyncManager(
                 byId[id] = item
             }
         }
-        val result = JSONArray()
-        byId.values.forEach { result.put(it) }
-        prefs.edit().putString(KEY_BOOKMARKS, result.toString()).apply()
+        val entries = mutableListOf<BookmarkStore.SavedPageEntry>()
+        byId.values.forEachIndexed { index, item ->
+            val url = item.optString("url")
+            if (url.isBlank()) return@forEachIndexed
+            val time = item.optLong("time")
+            entries.add(
+                BookmarkStore.SavedPageEntry(
+                    id = item.optString("id").ifBlank { "bm_" + url.hashCode().toString(16) },
+                    title = item.optString("title"),
+                    url = url,
+                    time = time,
+                    updatedAt = item.optLong("updatedAt").takeIf { it > 0L } ?: time,
+                    deleted = item.optBoolean("deleted"),
+                    kind = BookmarkStore.Kind.BOOKMARK,
+                    position = index
+                )
+            )
+        }
+        bookmarkStore.replace(BookmarkStore.Kind.BOOKMARK, entries)
     }
 
     private fun mergeHistory(remote: JSONArray?) {
         if (remote == null) return
         val byId = HashMap<String, JSONObject>()
-        val local = parseArray(prefs.getString(KEY_HISTORY, null))
-        for (index in 0 until local.length()) {
-            val item = local.optJSONObject(index) ?: continue
-            val url = item.optString("url")
-            if (url.isBlank()) continue
-            val id = stableId("h", url)
-            byId[id] = JSONObject()
-                .put("title", item.optString("title"))
-                .put("url", url)
-                .put("time", item.optLong("time"))
-                .put("visits", 1)
+        historyStore.load().forEach { entry ->
+            byId[stableId("h", entry.url)] = JSONObject()
+                .put("title", entry.title)
+                .put("url", entry.url)
+                .put("time", entry.time)
+                .put("visits", entry.visitCount)
         }
         for (index in 0 until remote.length()) {
             val item = remote.optJSONObject(index) ?: continue
@@ -1013,16 +1375,14 @@ class BrowserSyncManager(
             }
         }
         val capped = byId.values.sortedByDescending { it.optLong("time") }.take(HISTORY_LIMIT)
-        val result = JSONArray()
-        capped.forEach { entry ->
-            result.put(
-                JSONObject()
-                    .put("title", entry.optString("title"))
-                    .put("url", entry.optString("url"))
-                    .put("time", entry.optLong("time"))
+        historyStore.replace(capped.map { entry ->
+            HistoryStore.HistoryEntry(
+                title = entry.optString("title"),
+                url = entry.optString("url"),
+                time = entry.optLong("time"),
+                visitCount = entry.optInt("visits", 1).coerceAtLeast(1)
             )
-        }
-        prefs.edit().putString(KEY_HISTORY, result.toString()).apply()
+        })
     }
 
     private fun mergeDevices(remote: JSONObject?) {
@@ -1117,7 +1477,7 @@ class BrowserSyncManager(
         }
         if (blob.isBlank()) return
         prefs.edit().putString(KEY_VAULT, blob).apply()
-        val passphrase = vaultPassphrase ?: return
+        val passphrase = syncPassphrase() ?: return
         val plain = SyncCrypto.decrypt(blob, passphrase) ?: return
         val vault = try {
             JSONObject(plain)
@@ -1196,7 +1556,7 @@ class BrowserSyncManager(
                     name = item.optString("deviceName").ifBlank { "A synced device" },
                     platform = item.optString("platform"),
                     lastActiveAt = item.optLong("lastActiveAt"),
-                    tabs = tabsOf(item)
+                    tabs = tabsOf(id)
                 )
             )
         }
@@ -1211,7 +1571,7 @@ class BrowserSyncManager(
             name = item?.optString("deviceName").orEmpty().ifBlank { deviceName() },
             platform = item?.optString("platform").orEmpty().ifBlank { platformName() },
             lastActiveAt = item?.optLong("lastActiveAt") ?: 0L,
-            tabs = tabsOf(item),
+            tabs = tabsOf(deviceId()),
             isCurrent = true
         )
     }
@@ -1264,9 +1624,10 @@ class BrowserSyncManager(
         return result
     }
 
-    private fun tabsOf(item: JSONObject?): List<RemoteTab> {
+    private fun tabsOf(deviceId: String): List<RemoteTab> {
         val tabs = mutableListOf<RemoteTab>()
-        val openTabs = item?.optJSONArray("openTabs") ?: return tabs
+        val openTabs = parseObject(prefs.getString(KEY_REMOTE_DEVICE_TABS, null))
+            ?.optJSONArray(deviceId) ?: return tabs
         for (index in 0 until openTabs.length()) {
             val tab = openTabs.optJSONObject(index) ?: continue
             val url = tab.optString("url")
@@ -1361,12 +1722,6 @@ class BrowserSyncManager(
         }
     }
 
-    private fun isoNow(): String {
-        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
-        format.timeZone = TimeZone.getTimeZone("UTC")
-        return format.format(Date())
-    }
-
     private fun categoryKey(name: String): String = "sync_cat_$name"
 
     companion object {
@@ -1375,6 +1730,19 @@ class BrowserSyncManager(
         const val CAT_TABS = "tabs"
         const val CAT_PASSWORDS = "passwords"
         const val CAT_SETTINGS = "settings"
+
+        // v2 sync files in the one private gist. Every collection is SyncCrypto
+        // ciphertext; only the manifest is plaintext, and it holds no browsing data.
+        const val V2_MANIFEST_FILE = "uniq-sync-manifest.json"
+        const val V2_BOOKMARKS_FILE = "bookmarks.enc"
+        const val V2_HISTORY_FILE = "history.enc"
+        const val V2_TABS_FILE = "tabs.enc"
+        const val V2_SETTINGS_FILE = "settings.enc"
+        const val V2_PASSWORDS_FILE = "passwords.enc"
+        val V2_COLLECTION_FILES = listOf(
+            V2_BOOKMARKS_FILE, V2_HISTORY_FILE, V2_TABS_FILE,
+            V2_SETTINGS_FILE, V2_PASSWORDS_FILE
+        )
 
         private const val POLL_MS = 45_000L
         private const val PUSH_DELAY_MS = 3_000L
@@ -1413,8 +1781,13 @@ class BrowserSyncManager(
         private const val KEY_HOMEPAGE = "sync_homepage"
         private const val KEY_FLAGS = "sync_flags"
 
-        private const val KEY_BOOKMARKS = "bookmarks"
-        private const val KEY_HISTORY = "history"
+        private const val KEY_V2_MIGRATED = "sync_v2_migrated"
+        private const val KEY_V2_FILES = "sync_v2_files"
+        private const val KEY_V2_MANIFEST = "sync_v2_manifest"
+        private const val KEY_V2_REMOTE = "sync_v2_remote_seen"
+        private const val KEY_PASSPHRASE_SEALED = "sync_passphrase_sealed"
+        private const val KEY_REMOTE_DEVICE_TABS = "sync_remote_device_tabs"
+
         private const val KEY_PASSWORDS = "saved_passwords"
         private const val KEY_TABS = "open_tabs"
         private const val KEY_THEME = "theme_mode"
@@ -1422,3 +1795,6 @@ class BrowserSyncManager(
         private const val KEY_ADBLOCK = "adblock_enabled"
     }
 }
+
+/** Thrown when an encrypted sync file cannot be opened with the current passphrase. */
+private class WrongPassphraseException : Exception("Wrong sync passphrase")

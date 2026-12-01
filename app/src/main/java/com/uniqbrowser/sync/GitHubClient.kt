@@ -155,12 +155,15 @@ object GitHubClient {
         )
     }
 
-    fun findSyncGist(token: String): GistRef? {
+    fun findSyncGist(token: String): GistRef? = findGistWithFile(token, SYNC_FILE)
+
+    /** The gist holding the file [filename] — v2 sync looks for the manifest, not the v1 file. */
+    fun findGistWithFile(token: String, filename: String): GistRef? {
         val array = org.json.JSONArray(request("$API/gists?per_page=100", "GET", token, null))
         for (index in 0 until array.length()) {
             val gist = array.optJSONObject(index) ?: continue
             val files = gist.optJSONObject("files") ?: continue
-            if (files.has(SYNC_FILE)) {
+            if (files.has(filename)) {
                 return GistRef(
                     id = gist.optString("id"),
                     htmlUrl = gist.optString("html_url")
@@ -168,6 +171,65 @@ object GitHubClient {
             }
         }
         return null
+    }
+
+    /** All files of a gist, by name. Large files come back truncated from the API, so a
+     * truncated file is re-fetched from its raw URL. */
+    fun getGistFiles(token: String, id: String): Map<String, String> {
+        val response = JSONObject(request("$API/gists/$id", "GET", token, null))
+        val files = response.optJSONObject("files") ?: return emptyMap()
+        val result = LinkedHashMap<String, String>()
+        val keys = files.keys()
+        while (keys.hasNext()) {
+            val name = keys.next()
+            val file = files.optJSONObject(name) ?: continue
+            var content = file.optString("content")
+            if (file.optBoolean("truncated")) {
+                val rawUrl = file.optString("raw_url")
+                if (rawUrl.isNotBlank()) {
+                    content = try {
+                        request(rawUrl, "GET", token, null)
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                }
+            }
+            result[name] = content
+        }
+        return result
+    }
+
+    /** Creates a private gist with several files at once (v2 sync: manifest + encrypted files). */
+    fun createGistWithFiles(token: String, files: Map<String, String>): GistRef {
+        val filesJson = JSONObject()
+        files.forEach { (name, content) ->
+            filesJson.put(name, JSONObject().put("content", content))
+        }
+        val body = JSONObject()
+            .put("description", "Uniq Browser sync (encrypted, v2)")
+            .put("public", false)
+            .put("files", filesJson)
+        val response = JSONObject(request("$API/gists", "POST", token, body))
+        return GistRef(response.optString("id"), response.optString("html_url"))
+    }
+
+    /**
+     * Updates several gist files in one PATCH. A null value deletes that file — v2 uses
+     * this to remove the legacy plaintext v1 file once its data has been re-uploaded
+     * encrypted. Only the files in [files] are touched; the rest are left alone.
+     */
+    fun updateGistFiles(token: String, id: String, files: Map<String, String?>): GistRef {
+        val filesJson = JSONObject()
+        files.forEach { (name, content) ->
+            filesJson.put(
+                name,
+                if (content == null) JSONObject.NULL
+                else JSONObject().put("content", content)
+            )
+        }
+        val body = JSONObject().put("files", filesJson)
+        val response = JSONObject(request("$API/gists/$id", "PATCH", token, body))
+        return GistRef(response.optString("id", id), response.optString("html_url"))
     }
 
     fun createGist(token: String, content: String): GistRef {
