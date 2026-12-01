@@ -7679,6 +7679,19 @@ class BrowserActivity : Activity() {
             }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
         }
 
+        if (signedIn && manager != null) {
+            column.addView(sectionLabel("SYNC"))
+            column.addView(settingsRow(
+                "Manage sync",
+                "Sync status, categories, passphrase and Sync now"
+            ) {
+                showManageSyncPanel()
+            })
+            column.addView(settingsRow("Turn off sync", "Keep this profile's local data") {
+                confirmSignOut()
+            })
+        }
+
         column.addView(sectionLabel("PROFILE"))
         if (signedIn && manager != null) {
             column.addView(profileRow("Online", "@" + manager.accountLogin() + " \u00b7 synced"))
@@ -7688,6 +7701,9 @@ class BrowserActivity : Activity() {
             column.addView(bodyText("Uniq keeps one Guest and one Online profile. Signing in turns this profile into the Online one."))
         }
 
+        column.addView(settingsRow("Passwords & Autofill", "Saved logins and passphrase settings") {
+            showPasswordsPanel()
+        })
         column.addView(settingsRow("Devices", "Synced devices and their tabs") {
             showDevicesPanel()
         })

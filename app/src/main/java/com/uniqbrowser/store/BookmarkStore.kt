@@ -68,10 +68,10 @@ class BookmarkStore(context: Context) {
     @Volatile
     private var migrated = false
 
-    /** All entries of one kind, in display order (position, then time). */
+    /** All entries of one kind, in display order (stored sort order, then time). */
     fun load(kind: String): List<SavedPageEntry> {
         ensureMigrated()
-        return query("kind = ?", arrayOf(kind), "position ASC, time DESC")
+        return query("kind = ?", arrayOf(kind), "sort_order ASC, time DESC")
     }
 
     /** Entries of one kind that are not tombstoned, in display order. */
@@ -81,7 +81,7 @@ class BookmarkStore(context: Context) {
     /** All entries of both kinds, in display order within each kind. */
     fun loadAll(): List<SavedPageEntry> {
         ensureMigrated()
-        return query(null, null, "kind ASC, position ASC, time DESC")
+        return query(null, null, "kind ASC, sort_order ASC, time DESC")
     }
 
     /** True when [url] is saved (and not tombstoned) in [kind]. */
