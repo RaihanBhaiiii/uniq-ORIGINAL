@@ -1615,22 +1615,6 @@ class BrowserActivity : Activity() {
         panel.addView(header, LinearLayout.LayoutParams(-1, -2))
 
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(settingsRow("Search engine", searchEngine.name) {
-            val names = engines.map { it.name }.toTypedArray()
-            val checked = engines.indexOfFirst { it.name == searchEngine.name }.coerceAtLeast(0)
-            AlertDialog.Builder(this)
-                .setTitle("Search engine")
-                .setSingleChoiceItems(names, checked) { dialog, which ->
-                    searchEngine = engines[which]
-                    prefs.edit().putString(KEY_ENGINE, searchEngine.name).apply()
-                    sync?.markSettingsChanged()
-                    dialog.dismiss()
-                    hideOverlay(overlay)
-                    showNewTabPanel()
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
-        })
         body.addView(switchRow(
             "Shortcuts",
             "Show your pinned sites on the new tab page",
@@ -4945,13 +4929,6 @@ class BrowserActivity : Activity() {
         toggleRow.addView(blockerSwitch)
         body.addView(toggleRow, LinearLayout.LayoutParams(-1, -2))
 
-        if (!blockerReady) {
-            body.addView(settingsRow("Retry ad blocking") {
-                dismissSidebar(overlay, panel)
-                startBlocker()
-            })
-        }
-
         val desktopRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -5002,11 +4979,6 @@ class BrowserActivity : Activity() {
             showHistoryPanel()
         })
 
-        body.addView(settingsRow("Downloads", "Saved files and progress") {
-            dismissSidebar(overlay, panel)
-            showDownloadsPanel()
-        })
-
         val bookmarkCount = liveSavedPages(KEY_BOOKMARKS).size
         body.addView(settingsRow(
             "Bookmarks",
@@ -5017,7 +4989,7 @@ class BrowserActivity : Activity() {
             showSavedPanel(
                 KEY_BOOKMARKS,
                 "Bookmarks",
-                "Bookmark a page from Settings and it appears here."
+                "Tap the star in the menu to bookmark a page."
             )
         })
 
@@ -5126,6 +5098,7 @@ class BrowserActivity : Activity() {
 
         // The one Sync entry: everything about sync — on/off, passphrase, Sync now,
         // last synced, devices — lives on the Sync screen this opens.
+        body.addView(sectionLabel("GENERAL"))
         body.addView(settingsRow(
             "Sync",
             if (signedIn && manager != null) {
@@ -5356,7 +5329,7 @@ class BrowserActivity : Activity() {
 
         body.addView(sectionLabel("BROWSER"))
 
-        body.addView(settingsRow("Add to Home screen", "Install this site as an app icon") {
+        body.addView(settingsRow("Add to Home screen", "Pin this site to your Android home screen") {
             hideOverlay(overlay)
             promptAddToHome()
         })
@@ -5381,7 +5354,7 @@ class BrowserActivity : Activity() {
             showAddressBarPanel()
         })
 
-        body.addView(settingsRow("Add shortcut", "Pin a site to your home screen") {
+        body.addView(settingsRow("Add new tab shortcut", "Add a site tile to the new tab page") {
             hideOverlay(overlay)
             showHome()
             showShortcutEditor(null)
@@ -5476,13 +5449,13 @@ class BrowserActivity : Activity() {
             hideOverlay(overlay)
             showSafetyCheckPanel()
         })
-        body.addView(settingsRow("Clear browsing data") {
+        body.addView(settingsRow("Clear browsing data", "Cached pages, cookies, history and recent searches") {
             hideOverlay(overlay)
             clearBrowsingData()
         })
 
         body.addView(sectionLabel("ABOUT"))
-        body.addView(settingsRow("About Uniq") { showAbout() })
+        body.addView(settingsRow("About Uniq", "Version and info about Uniq") { showAbout() })
 
         val scroll = ScrollView(this).apply {
             isFillViewport = true
@@ -7715,9 +7688,6 @@ class BrowserActivity : Activity() {
             column.addView(bodyText("Uniq keeps one Guest and one Online profile. Signing in turns this profile into the Online one."))
         }
 
-        column.addView(settingsRow("Passwords & Autofill", "Saved logins on this device") {
-            showPasswordsPanel()
-        })
         column.addView(settingsRow("Devices", "Synced devices and their tabs") {
             showDevicesPanel()
         })
@@ -7849,20 +7819,6 @@ class BrowserActivity : Activity() {
         )
         card.addView(header, LinearLayout.LayoutParams(-1, -2))
 
-        card.addView(settingsRow("Passwords & Autofill", "Saved logins and the sync passphrase") {
-            hideOverlay(overlay)
-            showPasswordsPanel()
-        })
-        card.addView(settingsRow("Devices", "Manage synced devices, open or send a tab") {
-            hideOverlay(overlay)
-            showDevicesPanel()
-        })
-        if (signedIn) {
-            card.addView(settingsRow("Sign out / Turn off sync", "Local data stays in this profile") {
-                hideOverlay(overlay)
-                confirmSignOut()
-            })
-        }
 
         card.addView(sectionLabel("OTHER PROFILES"))
         ProfileStore.profiles(this).forEach { other ->
@@ -8781,12 +8737,8 @@ class BrowserActivity : Activity() {
         if (url.isNotBlank()) {
             labels.add("Copy address")
             actions.add { copyToClipboard("Address", url) }
-            labels.add("Find in page")
-            actions.add { showFindBar() }
             labels.add("Site permissions")
             actions.add { showSitePermissionsPanel() }
-            labels.add(if (desktopSite) "Request desktop site: on" else "Request desktop site: off")
-            actions.add { setDesktopSite(!desktopSite) }
             labels.add("Share as QR code")
             actions.add { QrShare.showQrShareDialog(this, url, current?.title.orEmpty()) }
             labels.add("Save full-page screenshot")
