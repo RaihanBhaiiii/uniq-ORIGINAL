@@ -15,8 +15,8 @@
         android:shortcutId="uniq_new_tab"
         android:enabled="true"
         android:icon="@android:drawable/ic_menu_add"
-        android:shortcutShortLabel="New tab"
-        android:shortcutLongLabel="Open a new tab">
+        android:shortcutShortLabel="@string/shortcut_new_tab_short"
+        android:shortcutLongLabel="@string/shortcut_new_tab_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.uniqbrowser"
@@ -31,8 +31,8 @@
         android:shortcutId="uniq_incognito"
         android:enabled="true"
         android:icon="@android:drawable/ic_lock_lock"
-        android:shortcutShortLabel="Incognito"
-        android:shortcutLongLabel="Open a new incognito tab">
+        android:shortcutShortLabel="@string/shortcut_incognito_short"
+        android:shortcutLongLabel="@string/shortcut_incognito_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.uniqbrowser"
@@ -47,8 +47,8 @@
         android:shortcutId="uniq_voice_search"
         android:enabled="true"
         android:icon="@android:drawable/ic_btn_speak_now"
-        android:shortcutShortLabel="Voice search"
-        android:shortcutLongLabel="Search with your voice">
+        android:shortcutShortLabel="@string/shortcut_voice_search_short"
+        android:shortcutLongLabel="@string/shortcut_voice_search_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.uniqbrowser"
