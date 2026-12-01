@@ -112,7 +112,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import android.view.ViewGroup
-import androidx.dynamicanimation.DynamicAnimation
+import androidx.dynamicanimation.animation.DynamicAnimation
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -2232,7 +2232,7 @@ class BrowserActivity : Activity() {
                             this@BrowserActivity.progress.visibility = View.VISIBLE
                             this@BrowserActivity.progress.progress = 8
                             installPageRules(tab, url)
-                            SitePrivacy.applyToWebView(this@BrowserActivity, view, Uri.parse(url).host, browserUserAgent)
+                            view?.let { SitePrivacy.applyToWebView(this@BrowserActivity, it, Uri.parse(url).host, browserUserAgent) }
                         }
                     }
                 }

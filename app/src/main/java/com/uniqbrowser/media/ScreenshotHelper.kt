@@ -43,7 +43,7 @@ object ScreenshotHelper {
     const val JPEG_QUALITY = 85
 
     /** Relative MediaStore directory for screenshots. */
-    const val RELATIVE_PATH = Environment.DIRECTORY_PICTURES + "/Uniq"
+    val RELATIVE_PATH = Environment.DIRECTORY_PICTURES + "/Uniq"
 
     sealed class Result {
         data class Success(val uri: Uri, val width: Int, val height: Int) : Result()

@@ -89,7 +89,8 @@ class SplashScreen : Activity() {
         try {
             lottieView.setAnimation(SPLASH_ASSET)
             lottieView.addLottieOnCompositionLoadedListener { compositionOk = true }
-            lottieView.addFailureListener { showFallback(root, lottieView) }
+            // Lottie 6.6.7 LottieAnimationView has no addFailureListener; failure
+            // is handled by the 400ms compositionOk timeout below + try/catch.
             lottieView.addAnimatorListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     animationEnded = true
