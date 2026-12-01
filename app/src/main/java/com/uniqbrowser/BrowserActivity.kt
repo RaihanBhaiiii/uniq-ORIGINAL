@@ -4816,6 +4816,7 @@ class BrowserActivity : Activity() {
         val tab = tabs.getOrNull(activeTab)
         val web = tab?.webView
         val currentPageUrl = tab?.url.orEmpty()
+
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -4853,7 +4854,134 @@ class BrowserActivity : Activity() {
         }
         panel.addView(actions, LinearLayout.LayoutParams(-1, -2))
 
-        // Account lives in the menu too, above the rest of the list.
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+
+
+        body.addView(settingsRow("New tab", "Open a fresh tab") {
+            dismissSidebar(overlay, panel)
+            addTab()
+        })
+
+        body.addView(settingsRow("New incognito tab", "Nothing is saved to history") {
+            dismissSidebar(overlay, panel)
+            addTab(incognito = true)
+        })
+
+        body.addView(settingsRow("Find in page", "Search the text on this page") {
+            dismissSidebar(overlay, panel)
+            showFindBar()
+        })
+
+        val history = loadHistory()
+        body.addView(settingsRow(
+            "History",
+            if (history.isEmpty()) "No pages yet"
+            else "${history.size} page${if (history.size == 1) "" else "s"}"
+        ) {
+            dismissSidebar(overlay, panel)
+            showHistoryPanel()
+        })
+
+        body.addView(settingsRow("Downloads", "Saved files and progress") {
+            dismissSidebar(overlay, panel)
+            showDownloadsPanel()
+        })
+
+        val bookmarkCount = liveSavedPages(KEY_BOOKMARKS).size
+        body.addView(settingsRow(
+            "Bookmarks",
+            if (bookmarkCount == 0) "No bookmarks yet"
+            else "$bookmarkCount saved"
+        ) {
+            dismissSidebar(overlay, panel)
+            showSavedPanel(
+                KEY_BOOKMARKS,
+                "Bookmarks",
+                "Bookmark a page from Settings and it appears here."
+            )
+        })
+
+        val desktopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(6), dp(10))
+            background = rounded(surface, dp(14))
+        }
+        val desktopLabels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        desktopLabels.addView(TextView(this).apply {
+            text = "Desktop site"
+            textSize = 15f
+            setTextColor(fg)
+        })
+        desktopLabels.addView(TextView(this).apply {
+            text = "Load the full desktop version of pages"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+        desktopRow.addView(desktopLabels, LinearLayout.LayoutParams(0, -2, 1f))
+        desktopRow.addView(Switch(this).apply {
+            isChecked = desktopSite
+            setOnCheckedChangeListener { _, checked -> setDesktopSite(checked) }
+        })
+        body.addView(desktopRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+
+        body.addView(settingsRow("Settings", "Appearance, privacy, sync and more") {
+            dismissSidebar(overlay, panel)
+            showSettingsPanel()
+        })
+
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(bg)
+        }
+        scroll.addView(body)
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        overlay.addView(
+            panel,
+            FrameLayout.LayoutParams(panelWidth, -1, Gravity.END or Gravity.TOP).apply {
+                topMargin = dp(54)
+                rightMargin = dp(8)
+                bottomMargin = dp(20)
+            }
+        )
+        // The card is parked on the menu button itself, not at a fixed offset below the
+        // toolbar, so its top-right corner sits where the button is.
+        showOverlay(overlay)
+        // Only the position is adjusted once the card has been measured, so the menu
+        // opens under the toolbar button in the same frame it is tapped.
+        overlay.post { anchorSidebarToMenu(overlay, panel) }
+    }
+
+    // Chrome-style Settings: everything that is not a daily page action lives
+    // here, so the menu stays minimal. Opened from the Settings row in showSidebar().
+    private fun showSettingsPanel() {
+        val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+        }
+        overlay.setOnClickListener { hideOverlay(overlay) }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = "Settings"
+            textSize = 20f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        panel.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        // Account lives at the top of Settings.
         val manager = sync
         val signedIn = manager != null && manager.isSignedIn()
         val accountRow = LinearLayout(this).apply {
@@ -4864,7 +4992,7 @@ class BrowserActivity : Activity() {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                dismissSidebar(overlay, panel)
+                hideOverlay(overlay)
                 openAccountPage()
             }
         }
@@ -4902,6 +5030,7 @@ class BrowserActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(6), 0, dp(6))
         }
+
 
         val toggleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -4941,35 +5070,10 @@ class BrowserActivity : Activity() {
 
         if (!blockerReady) {
             body.addView(settingsRow("Retry ad blocking") {
-                dismissSidebar(overlay, panel)
+                hideOverlay(overlay)
                 startBlocker()
             })
         }
-
-        val desktopRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(10), dp(6), dp(10))
-            background = rounded(surface, dp(14))
-        }
-        val desktopLabels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        desktopLabels.addView(TextView(this).apply {
-            text = "Desktop site"
-            textSize = 15f
-            setTextColor(fg)
-        })
-        desktopLabels.addView(TextView(this).apply {
-            text = "Load the full desktop version of pages"
-            textSize = 12f
-            setTextColor(muted)
-            setPadding(0, dp(3), 0, 0)
-        })
-        desktopRow.addView(desktopLabels, LinearLayout.LayoutParams(0, -2, 1f))
-        desktopRow.addView(Switch(this).apply {
-            isChecked = desktopSite
-            setOnCheckedChangeListener { _, checked -> setDesktopSite(checked) }
-        })
-        body.addView(desktopRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
         val engineRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5119,8 +5223,8 @@ class BrowserActivity : Activity() {
                 .setSingleChoiceItems(names, checked) { dialog, which ->
                     DynamicColor.saveReaderFont(prefs, fonts[which])
                     dialog.dismiss()
-                    dismissSidebar(overlay, panel)
-                    showSidebar()
+                    hideOverlay(overlay)
+                    showSettingsPanel()
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
@@ -5137,59 +5241,44 @@ class BrowserActivity : Activity() {
                 .setSingleChoiceItems(labels, checked) { dialog, which ->
                     DynamicColor.saveReaderLineSpacing(prefs, values[which])
                     dialog.dismiss()
-                    dismissSidebar(overlay, panel)
-                    showSidebar()
+                    hideOverlay(overlay)
+                    showSettingsPanel()
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
 
         body.addView(sectionLabel("BROWSER"))
+
         body.addView(settingsRow("Add to Home screen", "Install this site as an app icon") {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             promptAddToHome()
         })
-        body.addView(settingsRow("New incognito tab", "Nothing is saved to history") {
-            dismissSidebar(overlay, panel)
-            addTab(incognito = true)
-        })
-        body.addView(settingsRow("Find in page", "Search the text on this page") {
-            dismissSidebar(overlay, panel)
-            showFindBar()
-        })
+
         body.addView(settingsRow("Reader mode", "Strip the clutter and read the article") {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             enterReaderMode()
         })
+
         body.addView(settingsRow("Translate page", "Pick a language for this page") {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             offerTranslation(tabs.getOrNull(activeTab)?.webView)
         })
+
         body.addView(settingsRow("New tab page", "Search engine, shortcuts and news") {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             showNewTabPanel()
         })
+
         body.addView(settingsRow("Address bar", "Suggestions and search behavior") {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             showAddressBarPanel()
         })
+
         body.addView(settingsRow("Add shortcut", "Pin a site to your home screen") {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             showHome()
             showShortcutEditor(null)
-        })
-        val history = loadHistory()
-        body.addView(settingsRow(
-            "History",
-            if (history.isEmpty()) "No pages yet"
-            else "${history.size} page${if (history.size == 1) "" else "s"}"
-        ) {
-            dismissSidebar(overlay, panel)
-            showHistoryPanel()
-        })
-        body.addView(settingsRow("Downloads", "Saved files and progress") {
-            dismissSidebar(overlay, panel)
-            showDownloadsPanel()
         })
 
         val currentUrl = tabs.getOrNull(activeTab)?.url.orEmpty()
@@ -5198,58 +5287,49 @@ class BrowserActivity : Activity() {
             if (currentUrl.isBlank()) "Open a page to bookmark it" else displayUrl(currentUrl)
         ) {
             toggleSavedPage(KEY_BOOKMARKS, "bookmarks")
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
         })
+
         body.addView(settingsRow(
             if (pageSaved(KEY_READING_LIST, currentUrl)) "Remove from reading list"
             else "Add to reading list",
             if (currentUrl.isBlank()) "Save a page to read later" else "Keep this page for later"
         ) {
             toggleSavedPage(KEY_READING_LIST, "reading list")
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
         })
-        val bookmarkCount = liveSavedPages(KEY_BOOKMARKS).size
-        body.addView(settingsRow(
-            "Bookmarks",
-            if (bookmarkCount == 0) "No bookmarks yet"
-            else "$bookmarkCount saved"
-        ) {
-            dismissSidebar(overlay, panel)
-            showSavedPanel(
-                KEY_BOOKMARKS,
-                "Bookmarks",
-                "Bookmark a page from Settings and it appears here."
-            )
-        })
+
         val readingCount = liveSavedPages(KEY_READING_LIST).size
         body.addView(settingsRow(
             "Reading list",
             if (readingCount == 0) "Nothing saved for later"
             else "$readingCount saved for later"
         ) {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             showSavedPanel(
                 KEY_READING_LIST,
                 "Reading list",
                 "Add a page from Settings to read it later."
             )
         })
+
         val offlineCount = ReaderMode.load(prefs).size
         body.addView(settingsRow(
             "Offline reading",
             if (offlineCount == 0) "Save an article from Reader mode"
             else "$offlineCount article${if (offlineCount == 1) "" else "s"} saved"
         ) {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             showOfflineArticlesPanel()
         })
+
         val savedGroupCount = loadSavedGroups().size
         body.addView(settingsRow(
             "Saved tab groups",
             if (savedGroupCount == 0) "Keep a tab group for later"
             else "$savedGroupCount saved"
         ) {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             showSavedGroupsPanel()
         })
 
@@ -5259,7 +5339,7 @@ class BrowserActivity : Activity() {
             if (userScripts.isEmpty()) "Add your own page scripts"
             else "${userScripts.count { it.enabled }} of ${userScripts.size} active"
         ) {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             showUserScriptsPanel()
         })
 
@@ -5271,11 +5351,11 @@ class BrowserActivity : Activity() {
                 else -> "Protect Uniq, profiles and saved passwords"
             }
         ) {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             showAppLockPanel()
         })
         body.addView(settingsRow("Passwords", passwordsDetail()) {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             if (lockPasswords && !appLocked) {
                 requestUnlockNow { showPasswordsPanel() }
             } else {
@@ -5283,15 +5363,15 @@ class BrowserActivity : Activity() {
             }
         })
         body.addView(settingsRow("Site permissions", sitePermissionsDetail()) {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             showSitePermissionsPanel()
         })
         body.addView(settingsRow("Safety check", "Check protections, permissions, and the engine") {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             showSafetyCheckPanel()
         })
         body.addView(settingsRow("Clear browsing data") {
-            dismissSidebar(overlay, panel)
+            hideOverlay(overlay)
             clearBrowsingData()
         })
 
@@ -5305,20 +5385,8 @@ class BrowserActivity : Activity() {
         scroll.addView(body)
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        overlay.addView(
-            panel,
-            FrameLayout.LayoutParams(panelWidth, -1, Gravity.END or Gravity.TOP).apply {
-                topMargin = dp(54)
-                rightMargin = dp(8)
-                bottomMargin = dp(20)
-            }
-        )
-        // The card is parked on the menu button itself, not at a fixed offset below the
-        // toolbar, so its top-right corner sits where the button is.
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
         showOverlay(overlay)
-        // Only the position is adjusted once the card has been measured, so the menu
-        // opens under the toolbar button in the same frame it is tapped.
-        overlay.post { anchorSidebarToMenu(overlay, panel) }
     }
 
     // Lines the card's top-right corner up with the toolbar menu button, so the menu
