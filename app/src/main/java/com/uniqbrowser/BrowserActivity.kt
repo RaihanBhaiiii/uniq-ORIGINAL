@@ -4948,6 +4948,31 @@ class BrowserActivity : Activity() {
             })
         }
 
+        val desktopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(6), dp(10))
+            background = rounded(surface, dp(14))
+        }
+        val desktopLabels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        desktopLabels.addView(TextView(this).apply {
+            text = "Desktop site"
+            textSize = 15f
+            setTextColor(fg)
+        })
+        desktopLabels.addView(TextView(this).apply {
+            text = "Load the full desktop version of pages"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+        desktopRow.addView(desktopLabels, LinearLayout.LayoutParams(0, -2, 1f))
+        desktopRow.addView(Switch(this).apply {
+            isChecked = desktopSite
+            setOnCheckedChangeListener { _, checked -> setDesktopSite(checked) }
+        })
+        body.addView(desktopRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+
         body.addView(settingsRow("New tab", "Open a fresh tab") {
             dismissSidebar(overlay, panel)
             addTab()
@@ -4992,30 +5017,6 @@ class BrowserActivity : Activity() {
             )
         })
 
-        val desktopRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(10), dp(6), dp(10))
-            background = rounded(surface, dp(14))
-        }
-        val desktopLabels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        desktopLabels.addView(TextView(this).apply {
-            text = "Desktop site"
-            textSize = 15f
-            setTextColor(fg)
-        })
-        desktopLabels.addView(TextView(this).apply {
-            text = "Load the full desktop version of pages"
-            textSize = 12f
-            setTextColor(muted)
-            setPadding(0, dp(3), 0, 0)
-        })
-        desktopRow.addView(desktopLabels, LinearLayout.LayoutParams(0, -2, 1f))
-        desktopRow.addView(Switch(this).apply {
-            isChecked = desktopSite
-            setOnCheckedChangeListener { _, checked -> setDesktopSite(checked) }
-        })
-        body.addView(desktopRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
         body.addView(settingsRow("Settings", "Appearance, privacy, sync and more") {
             dismissSidebar(overlay, panel)
@@ -5027,11 +5028,11 @@ class BrowserActivity : Activity() {
             setBackgroundColor(bg)
         }
         scroll.addView(body)
-        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, -2))
 
         overlay.addView(
             panel,
-            FrameLayout.LayoutParams(panelWidth, -1, Gravity.END or Gravity.TOP).apply {
+            FrameLayout.LayoutParams(panelWidth, -2, Gravity.END or Gravity.TOP).apply {
                 topMargin = dp(54)
                 rightMargin = dp(8)
                 bottomMargin = dp(20)
