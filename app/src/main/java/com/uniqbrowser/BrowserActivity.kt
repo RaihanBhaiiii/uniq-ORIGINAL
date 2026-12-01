@@ -4969,6 +4969,20 @@ class BrowserActivity : Activity() {
             showFindBar()
         })
 
+        body.addView(settingsRow("Reader mode", "Read this page without clutter") {
+            dismissSidebar(overlay, panel)
+            enterReaderMode()
+        })
+
+        body.addView(settingsRow(
+            "Userscripts",
+            if (userScripts.isEmpty()) "Add your own page scripts"
+            else "${userScripts.count { it.enabled }} of ${userScripts.size} active"
+        }) {
+            dismissSidebar(overlay, panel)
+            showUserScriptsPanel()
+        })
+
         val history = loadHistory()
         body.addView(settingsRow(
             "History",
@@ -5334,11 +5348,6 @@ class BrowserActivity : Activity() {
             promptAddToHome()
         })
 
-        body.addView(settingsRow("Reader mode", "Strip the clutter and read the article") {
-            hideOverlay(overlay)
-            enterReaderMode()
-        })
-
         body.addView(settingsRow("Translate page", "Pick a language for this page") {
             hideOverlay(overlay)
             offerTranslation(tabs.getOrNull(activeTab)?.webView)
@@ -5410,16 +5419,6 @@ class BrowserActivity : Activity() {
         ) {
             hideOverlay(overlay)
             showSavedGroupsPanel()
-        })
-
-        body.addView(sectionLabel("EXTENSIONS"))
-        body.addView(settingsRow(
-            "Userscripts",
-            if (userScripts.isEmpty()) "Add your own page scripts"
-            else "${userScripts.count { it.enabled }} of ${userScripts.size} active"
-        ) {
-            hideOverlay(overlay)
-            showUserScriptsPanel()
         })
 
         body.addView(sectionLabel("PRIVACY"))
