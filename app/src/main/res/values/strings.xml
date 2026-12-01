@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_new_tab_short">New tab</string>
+    <string name="shortcut_new_tab_long">Open a new tab</string>
+    <string name="shortcut_incognito_short">Incognito</string>
+    <string name="shortcut_incognito_long">Open a new incognito tab</string>
+    <string name="shortcut_voice_search_short">Voice search</string>
+    <string name="shortcut_voice_search_long">Search with your voice</string>
+</resources>
