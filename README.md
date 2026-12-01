@@ -2,6 +2,15 @@
 
 A fast, private Android browser with built-in ad and tracker blocking. The interface is a clean-room Chrome-style layout: one top toolbar with a home button, pill-shaped address bar, new-tab button, tab count, and a settings button, a toolbar that slides away while scrolling, pull-to-refresh, a tab switcher, and a settings sidebar. The app is branded Uniq, with a gradient launcher icon and an "Uniq" home screen.
 
+## What's new in 1.4.0
+
+- Motion: springy toolbar, staggered panel entrances, tab-card swipe-to-close, Lottie splash, elastic pull-to-refresh, reader crossfade, and a reduce-motion setting.
+- Look: wallpaper dynamic color, AMOLED pure-black theme, reader fonts and line spacing, haptics, home widget, Quick Settings tile, and app shortcuts.
+- Browser: ad-blocking stats dashboard, picture-in-picture, background-audio controls, QR share, full-page screenshots, built-in PDF viewer, and voice search.
+- Privacy: HTTPS-only mode (local hosts exempt), per-site cookie/fingerprinting/clear-on-exit controls, Have I Been Pwned breach checks, and biometric lock for individual tabs.
+- Sync & downloads: background sync every 15 minutes (WorkManager), Wi-Fi-only downloads, download speed display, and automatic filename dedup.
+- Under the hood: SQLite history/bookmark/tab-session stores with migration from SharedPreferences (tab sessions migrate in 1.4.0; history/bookmark migration activates in 1.5 once sync reads the new stores), pure-Kotlin helpers with unit tests, and a documented Room/Compose path for later.
+
 ## What is included
 
 - Android 7.0 / API 24 minimum.
@@ -49,7 +58,7 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 
 The app reads `https://uniq-browser.tipuraihanff.workers.dev/` at startup. The Worker should return JSON with `latestVersion`, `releaseNotes`, and `downloadUrl`. For a release, increase both `versionName` and `versionCode` in `app/build.gradle.kts`, publish the APK, and update the Worker values. The APK URL must be publicly downloadable over HTTPS, point to this app, and use the same signing key as the installed app. Android will still ask the user to confirm APK installation and may ask them to allow Uniq to install apps.
 
-The app version in this source is `1.3.0` (`versionCode` 6). The live Worker still advertises `1.2.1`, and its `downloadUrl` remains a placeholder; the Worker has not been changed. To test a forced upgrade after installing `1.3.0`, publish a Worker version higher than `1.3.0` and set a working APK URL.
+The app version in this source is `1.4.0` (`versionCode` 7). The live Worker still advertises `1.2.1`, and its `downloadUrl` remains a placeholder; the Worker has not been changed. To test a forced upgrade after installing `1.4.0`, publish a Worker version higher than `1.4.0` and set a working APK URL.
 
 ## Build and test
 

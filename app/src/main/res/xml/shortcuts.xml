@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Workstream A — static app shortcuts (Uniq v1.4).
+     All three shortcuts launch BrowserActivity with a plain ACTION_VIEW
+     intent plus the v1.4 launch-mode extra
+     "com.uniqbrowser.extra.LAUNCH_MODE" (values: "new_tab", "incognito",
+     "voice"). No data URI is used: BrowserActivity has no handler for a
+     custom scheme, and a VIEW intent with an http(s) URL would open that
+     URL instead of a fresh tab. BrowserActivity must handle the extra in
+     onCreate/onNewIntent — see INTEGRATION_A.md for the exact anchor lines.
+     Manifest: add inside the BrowserActivity <activity> element:
+         <meta-data android:name="android.app.shortcuts"
+             android:resource="@xml/shortcuts" /> -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="uniq_new_tab"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_add"
+        android:shortcutShortLabel="New tab"
+        android:shortcutLongLabel="Open a new tab">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.uniqbrowser"
+            android:targetClass="com.uniqbrowser.BrowserActivity">
+            <extra
+                android:name="com.uniqbrowser.extra.LAUNCH_MODE"
+                android:value="new_tab" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="uniq_incognito"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_lock_lock"
+        android:shortcutShortLabel="Incognito"
+        android:shortcutLongLabel="Open a new incognito tab">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.uniqbrowser"
+            android:targetClass="com.uniqbrowser.BrowserActivity">
+            <extra
+                android:name="com.uniqbrowser.extra.LAUNCH_MODE"
+                android:value="incognito" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="uniq_voice_search"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_btn_speak_now"
+        android:shortcutShortLabel="Voice search"
+        android:shortcutLongLabel="Search with your voice">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.uniqbrowser"
+            android:targetClass="com.uniqbrowser.BrowserActivity">
+            <extra
+                android:name="com.uniqbrowser.extra.LAUNCH_MODE"
+                android:value="voice" />
+        </intent>
+    </shortcut>
+</shortcuts>

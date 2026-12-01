@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import com.uniqbrowser.downloads.DownloadScheduler
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -374,6 +375,9 @@ object DownloadCenter {
     private fun createTarget(task: Task) {
         val context = appContext ?: error("Downloads are not ready")
         if (Build.VERSION.SDK_INT >= 29) {
+            // v1.4: do not create a second file with the same display name —
+            // the name shown in the downloads list is the name on disk.
+            task.name = DownloadScheduler.uniqueDisplayName(context.contentResolver, task.name)
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, task.name)
                 put(MediaStore.Downloads.MIME_TYPE, task.mime)
