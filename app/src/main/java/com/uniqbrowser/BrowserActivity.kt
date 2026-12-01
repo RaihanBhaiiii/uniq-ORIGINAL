@@ -4854,11 +4854,99 @@ class BrowserActivity : Activity() {
         }
         panel.addView(actions, LinearLayout.LayoutParams(-1, -2))
 
+        // Account at the top of the menu.
+        val manager = sync
+        val signedIn = manager != null && manager.isSignedIn()
+        val accountRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = rounded(surface, dp(18))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                dismissSidebar(overlay, panel)
+                openAccountPage()
+            }
+        }
+        accountRow.addView(
+            buildAvatarView(dp(34)),
+            LinearLayout.LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(10) }
+        )
+        val accountLabels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        accountLabels.addView(TextView(this).apply {
+            text = if (signedIn && manager != null) {
+                manager.accountName().ifBlank { manager.accountLogin() }
+            } else "Guest"
+            textSize = 15f
+            setTextColor(fg)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(-1, -2))
+        accountLabels.addView(TextView(this).apply {
+            text = if (signedIn && manager != null) "@" + manager.accountLogin()
+            else "Tap to sign in"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(2), 0, 0)
+        }, LinearLayout.LayoutParams(-1, -2))
+        accountRow.addView(accountLabels, LinearLayout.LayoutParams(0, -2, 1f))
+        accountRow.addView(TextView(this).apply {
+            text = "\u203a"
+            textSize = 20f
+            setTextColor(muted)
+        })
+        panel.addView(accountRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(6), 0, dp(6))
         }
 
+
+        val toggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(6), dp(10))
+            background = rounded(surface, dp(14))
+        }
+        val toggleLabels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        toggleLabels.addView(TextView(this).apply {
+            text = "Ad blocking"
+            textSize = 15f
+            setTextColor(fg)
+        })
+        toggleLabels.addView(TextView(this).apply {
+            text = if (blockerReady) "Ads and trackers are blocked" else "Not ready"
+            textSize = 12f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+        toggleRow.addView(toggleLabels, LinearLayout.LayoutParams(0, -2, 1f))
+        val blockerSwitch = Switch(this).apply {
+            isChecked = blockerEnabled
+            isEnabled = blockerReady
+            setOnCheckedChangeListener { _, checked ->
+                blockerEnabled = checked
+                prefs.edit().putBoolean(KEY_BLOCKING, checked).apply()
+                sync?.markSettingsChanged()
+                Toast.makeText(
+                    this@BrowserActivity,
+                    if (checked) "Ad blocking on" else "Ad blocking off",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        toggleRow.addView(blockerSwitch)
+        body.addView(toggleRow, LinearLayout.LayoutParams(-1, -2))
+
+        if (!blockerReady) {
+            body.addView(settingsRow("Retry ad blocking") {
+                dismissSidebar(overlay, panel)
+                startBlocker()
+            })
+        }
 
         body.addView(settingsRow("New tab", "Open a fresh tab") {
             dismissSidebar(overlay, panel)
