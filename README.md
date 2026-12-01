@@ -58,7 +58,7 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 
 The app reads `https://uniq-browser.tipuraihanff.workers.dev/` at startup. The Worker should return JSON with `latestVersion`, `releaseNotes`, and `downloadUrl`. For a release, increase both `versionName` and `versionCode` in `app/build.gradle.kts`, publish the APK, and update the Worker values. The APK URL must be publicly downloadable over HTTPS, point to this app, and use the same signing key as the installed app. Android will still ask the user to confirm APK installation and may ask them to allow Uniq to install apps.
 
-The app version in this source is `1.4.0` (`versionCode` 7). The live Worker still advertises `1.2.1`, and its `downloadUrl` remains a placeholder; the Worker has not been changed. To test a forced upgrade after installing `1.4.0`, publish a Worker version higher than `1.4.0` and set a working APK URL.
+The app version in this source is `1.5.1` (`versionCode` 9). The live Worker still advertises `1.2.1`, and its `downloadUrl` remains a placeholder; the Worker has not been changed. To test a forced upgrade after installing `1.5.1`, publish a Worker version higher than `1.5.1` and set a working APK URL.
 
 ## Build and test
 

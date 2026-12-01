@@ -11,8 +11,8 @@ android {
         applicationId = "com.uniqbrowser"
         minSdk = 24
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.5.0"
+        versionCode = 9
+        versionName = "1.5.1"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
