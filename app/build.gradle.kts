@@ -43,5 +43,7 @@ dependencies {
     implementation("com.airbnb.android:lottie:6.6.7")
     implementation("com.google.zxing:core:3.5.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    // R8: okio references javax.annotation.Nullable; jsr305 provides it.
+    implementation("com.google.code.findbugs:jsr305:3.0.2")
     testImplementation("junit:junit:4.13.2")
 }
