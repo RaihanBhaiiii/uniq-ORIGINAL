@@ -1,5 +1,10 @@
 # Real Gist sync — Uniq 1.5.0
 
+> Note (1.6.0): the Sync Passphrase described below has been removed. The AES key
+> is generated on the first sync, sealed with the Android Keystore, and stored in
+> the account's sync manifest, so GitHub sign-in alone unlocks sync on any device.
+> The file format and merge rules are unchanged.
+
 Sync in 1.5 is real two-way sync with end-to-end encryption, running in the
 background. It uses **only a private GitHub Gist** as transport. There is no
 Google service anywhere in sync, and no server or VPS to run: GitHub stores

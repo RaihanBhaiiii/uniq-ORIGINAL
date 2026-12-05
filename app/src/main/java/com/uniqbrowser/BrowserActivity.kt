@@ -51,6 +51,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -5154,7 +5155,7 @@ class BrowserActivity : Activity() {
             setPadding(0, dp(6), 0, dp(6))
         }
 
-        // The one Sync entry: everything about sync — on/off, passphrase, Sync now,
+        // The one Sync entry: everything about sync — on/off, categories, Sync now,
         // last synced, devices — lives on the Sync screen this opens.
         body.addView(sectionLabel("GENERAL"))
         body.addView(settingsRow(
@@ -7648,27 +7649,42 @@ class BrowserActivity : Activity() {
 
     private fun closeAccountPage() {
         val page = accountPageView ?: return
-        accountPageView = null
-        topBar.visibility = if (standaloneMode) View.GONE else View.VISIBLE
-        topBar.translationY = 0f
-        toolbarHidden = false
-        hideAccum = 0
-        // The account page had the full window, so the page padding was cleared. Put
-        // the toolbar strip back before the browser page is shown again, otherwise the
-        // first page drawn after closing sits underneath the toolbar.
-        settleChrome()
         if (MotionKit.animationsEnabled(this, prefs) && page.isAttachedToWindow) {
+            // Let the page leave first. Bringing the toolbar back before this animation
+            // ends drew it on top of the page while the page's padding was already restored,
+            // which is the jump that was visible when closing.
+            page.animate().cancel()
             page.animate()
                 .alpha(0f)
                 .translationX(dp(18).toFloat())
                 .setDuration(140L)
-                .withEndAction {
-                    if (page.parent != null) renderActiveTab()
-                }
+                .setInterpolator(AccelerateInterpolator(1.6f))
+                .withEndAction { restorePageChrome() }
                 .start()
             return
         }
+        restorePageChrome()
+    }
+
+    // Closing the account page swaps a full-window page for the browser and its toolbar in
+    // one frame, then fades that frame in, so nothing is seen sliding under a toolbar that
+    // was not there a moment ago.
+    private fun restorePageChrome() {
+        val page = accountPageView
+        accountPageView = null
+        if (page != null && page.parent === pageArea) pageArea.removeView(page)
+        topBar.visibility = if (standaloneMode) View.GONE else View.VISIBLE
+        topBar.translationY = 0f
+        toolbarHidden = false
+        hideAccum = 0
+        settleChrome()
         renderActiveTab()
+        if (!standaloneMode && MotionKit.animationsEnabled(this, prefs)) {
+            pageArea.alpha = 0f
+            pageArea.animate().alpha(1f).setDuration(150L).start()
+            topBar.alpha = 0f
+            topBar.animate().alpha(1f).setDuration(150L).start()
+        }
     }
 
     private fun buildAccountPage(): View {
@@ -7759,7 +7775,7 @@ class BrowserActivity : Activity() {
             column.addView(sectionLabel("SYNC"))
             column.addView(settingsRow(
                 "Manage sync",
-                "Sync status, categories, passphrase and Sync now"
+                "Sync status, categories and Sync now"
             ) {
                 showManageSyncPanel()
             })
@@ -7777,7 +7793,7 @@ class BrowserActivity : Activity() {
             column.addView(bodyText("Uniq keeps one Guest and one Online profile. Signing in turns this profile into the Online one."))
         }
 
-        column.addView(settingsRow("Passwords & Autofill", "Saved logins and passphrase settings") {
+        column.addView(settingsRow("Passwords & Autofill", "Saved logins and autofill") {
             showPasswordsPanel()
         })
         column.addView(settingsRow("Devices", "Synced devices and their tabs") {
@@ -8081,8 +8097,8 @@ class BrowserActivity : Activity() {
                 "private GitHub Gist that only your account can open."
         ))
         panel.addView(bodyText(
-            "Passwords are encrypted on this device with your own sync passphrase before they " +
-                "are uploaded, so GitHub only ever stores ciphertext."
+            "Passwords are encrypted on this device before they are uploaded, so GitHub only " +
+                "ever stores ciphertext. Signing in with GitHub is the only step."
         ))
         panel.addView(bodyText(
             "GitHub opens in your browser so you can sign in and approve Uniq, then returns you " +
@@ -8250,11 +8266,11 @@ class BrowserActivity : Activity() {
         account.addView(identity, LinearLayout.LayoutParams(0, -2, 1f))
         panel.addView(account, LinearLayout.LayoutParams(-1, -2))
 
-        // The one status line for this screen: state and last sync live here, together
-        // with the passphrase and Sync now button below.
+        // Signing in with GitHub is the whole setup: the sync key lives with the account, so
+        // there is no passphrase to choose, remember or type again.
         panel.addView(TextView(this).apply {
-            text = "End-to-end encrypted — everything is locked on this device with your " +
-                "sync passphrase before it reaches GitHub."
+            text = "Signed in with GitHub — bookmarks, history, tabs, passwords and settings " +
+                "sync through your private gist. Nothing else to set up."
             textSize = 12f
             setTextColor(muted)
             setPadding(0, dp(2), 0, dp(6))
@@ -8278,7 +8294,7 @@ class BrowserActivity : Activity() {
             Triple(
                 BrowserSyncManager.CAT_PASSWORDS,
                 "Passwords & Autofill",
-                "Encrypted with your sync passphrase"
+                "Included in your encrypted sync file"
             ),
             Triple(BrowserSyncManager.CAT_SETTINGS, "Settings", "Theme, search engine, ad blocking")
         )
@@ -8291,28 +8307,10 @@ class BrowserActivity : Activity() {
                 manager.categoryEnabled(key),
                 active
             ) { value ->
-                if (key == BrowserSyncManager.CAT_PASSWORDS && value &&
-                    !manager.hasVaultPassphrase()
-                ) {
-                    hideOverlay(overlay)
-                    showPassphraseDialog()
-                    return@switchRow
-                }
-                if (!manager.setCategoryEnabled(key, value)) {
-                    hideOverlay(overlay)
-                    showPassphraseDialog()
-                }
+                manager.setCategoryEnabled(key, value)
             }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
         }
 
-        body.addView(settingsRow(
-            "Sync passphrase",
-            if (manager.hasVaultPassphrase()) "Unlocked on this device"
-            else "Required before anything syncs — if lost, synced data cannot be read"
-        ) {
-            hideOverlay(overlay)
-            showPassphraseDialog()
-        })
         body.addView(settingsRow("Sync now", "Last synced " + manager.lastSyncedLabel()) {
             manager.syncNow()
             SyncWorker.enqueueNow(this)
@@ -8334,10 +8332,7 @@ class BrowserActivity : Activity() {
                 setPadding(dp(4), dp(10), dp(4), 0)
             })
         }
-        body.addView(settingsRow(
-            "Sync health & recovery",
-            if (manager.recoveryConfigured()) "Recovery code set" else "No recovery code yet"
-        ) {
+        body.addView(settingsRow("Sync health", "Uploads, devices and the last sync") {
             hideOverlay(overlay)
             showSyncHealthPanel()
         })
@@ -8353,52 +8348,6 @@ class BrowserActivity : Activity() {
         showOverlay(overlay)
     }
 
-    private fun showPassphraseDialog() {
-        val manager = sync ?: return
-        val column = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-        }
-        val input = EditText(this).apply {
-            hint = "Sync passphrase"
-            setHintTextColor(muted)
-            setTextColor(fg)
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        column.addView(input, LinearLayout.LayoutParams(-1, -2))
-        column.addView(TextView(this).apply {
-            text = if (manager.hasRemoteVault()) {
-                "Enter the passphrase already used for this account."
-            } else {
-                "Choose a passphrase. It encrypts bookmarks, history, tabs, settings and " +
-                    "passwords on this device before upload and is never sent to GitHub. " +
-                    "Losing it means the encrypted sync data cannot be read."
-            }
-            textSize = 12f
-            setTextColor(muted)
-            setPadding(0, dp(8), 0, 0)
-        }, LinearLayout.LayoutParams(-1, -2))
-        AlertDialog.Builder(this)
-            .setTitle(
-                if (manager.hasRemoteVault()) "Unlock sync" else "Set sync passphrase"
-            )
-            .setView(column)
-            .setPositiveButton("Save") { _, _ ->
-                var failure: String? = null
-                manager.setPassphrase(input.text.toString()) { message -> failure = message }
-                val problem = failure
-                if (problem != null) {
-                    Toast.makeText(this, problem, Toast.LENGTH_LONG).show()
-                    showPassphraseDialog()
-                } else {
-                    Toast.makeText(this, "Sync passphrase saved", Toast.LENGTH_SHORT).show()
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
     // Called after the engine is ready; all network work runs on a background thread.
     private fun maybeCheckFilterUpdates() {
         if (!FilterUpdater.dueForCheck(prefs)) return
@@ -8408,7 +8357,7 @@ class BrowserActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------- sync health + recovery
+    // ---------------------------------------------------------------- sync health
 
     private fun showSyncHealthPanel() {
         val manager = sync ?: return
@@ -8462,20 +8411,9 @@ class BrowserActivity : Activity() {
             health.devices.toString() + if (health.devices == 1) " device" else " devices"
         ) {})
         body.addView(settingsRow(
-            "Passwords vault",
-            when {
-                health.vaultUnlocked -> "Unlocked on this device"
-                health.remoteVault -> "Locked, encrypted copy on the account"
-                else -> "Not set up"
-            }
+            "Passwords",
+            if (health.remoteVault) "Synced with your account" else "Nothing uploaded yet"
         ) {})
-        body.addView(settingsRow(
-            "Recovery code",
-            if (health.recovery) "Set: unlocks the vault on a new device" else "Not set"
-        ) {
-            hideOverlay(overlay)
-            showRecoveryDialog()
-        })
         if (health.gistUrl.isNotBlank()) {
             body.addView(settingsRow("Sync file", "Open the private gist on GitHub") {
                 hideOverlay(overlay)
@@ -8499,108 +8437,6 @@ class BrowserActivity : Activity() {
 
     private fun sizeLabel(bytes: Int): String =
         android.text.format.Formatter.formatShortFileSize(this, bytes.toLong())
-
-    private fun showRecoveryDialog() {
-        val manager = sync ?: return
-        val message = if (manager.recoveryConfigured()) {
-            "A recovery code is set for this account. You can replace it, or unlock this device " +
-                "with a code you saved earlier."
-        } else {
-            "A recovery code unlocks the passwords vault on a new device when you no longer " +
-                "remember the passphrase. Uniq shows it once; save it somewhere safe."
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Recovery code")
-            .setMessage(message)
-            .setPositiveButton(if (manager.recoveryConfigured()) "Replace" else "Create") { _, _ ->
-                createRecoveryCodeNow()
-            }
-            .setNeutralButton("Use a code") { _, _ -> showUseRecoveryCodeDialog() }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun createRecoveryCodeNow() {
-        val manager = sync ?: return
-        if (!manager.hasVaultPassphrase()) {
-            AlertDialog.Builder(this)
-                .setTitle("Unlock the vault first")
-                .setMessage(
-                    "The recovery code wraps your sync passphrase, so the vault has to be " +
-                        "unlocked on this device before a code can be made."
-                )
-                .setPositiveButton("Enter passphrase") { _, _ -> showPassphraseDialog() }
-                .setNegativeButton("Cancel", null)
-                .show()
-            return
-        }
-        val code = manager.createRecoveryCode()
-        if (code.isBlank()) {
-            Toast.makeText(this, "The recovery code could not be created", Toast.LENGTH_LONG).show()
-            return
-        }
-        val column = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-        }
-        column.addView(TextView(this).apply {
-            text = code
-            textSize = 18f
-            setTextColor(fg)
-            typeface = Typeface.MONOSPACE
-            setTextIsSelectable(true)
-            letterSpacing = 0.12f
-        })
-        column.addView(TextView(this).apply {
-            text = "This is shown once. Anyone with this code and access to your sync account " +
-                "can unlock the passwords vault, so keep it out of screenshots and chats."
-            textSize = 12f
-            setTextColor(muted)
-            setPadding(0, dp(10), 0, 0)
-        })
-        AlertDialog.Builder(this)
-            .setTitle("Your recovery code")
-            .setView(column)
-            .setPositiveButton("Copy") { _, _ -> copyToClipboard("Recovery code", code) }
-            .setNegativeButton("Done", null)
-            .show()
-    }
-
-    private fun showUseRecoveryCodeDialog() {
-        val manager = sync ?: return
-        val input = EditText(this).apply {
-            hint = "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"
-            setHintTextColor(muted)
-            setTextColor(fg)
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
-        }
-        val column = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-        }
-        column.addView(input, LinearLayout.LayoutParams(-1, -2))
-        column.addView(TextView(this).apply {
-            text = "The code is not sent anywhere: it only unwraps the passphrase already stored " +
-                "with your sync account."
-            textSize = 12f
-            setTextColor(muted)
-            setPadding(0, dp(8), 0, 0)
-        })
-        AlertDialog.Builder(this)
-            .setTitle("Use a recovery code")
-            .setView(column)
-            .setPositiveButton("Unlock") { _, _ ->
-                val ok = manager.adoptRecoveryCode(input.text.toString())
-                Toast.makeText(
-                    this,
-                    if (ok) "Vault unlocked" else "That code does not match this account",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
 
     private fun showDevicesPanel() {
         val manager = sync ?: return

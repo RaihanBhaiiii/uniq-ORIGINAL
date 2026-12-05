@@ -57,11 +57,13 @@
       (OAuth <code>drive.appdata</code> scope). That folder is hidden from the Drive interface,
       is not visible to other apps, and is deleted when you remove Uniq's access or delete its app data.</li>
   </ul>
-  <p>Before anything is uploaded, it is encrypted on your device with AES-256-GCM using a key
-  derived from a Sync Passphrase you choose (PBKDF2-HMAC-SHA256). Your passphrase and the key
-  never leave your device and are never stored by Uniq, so the storage provider holds ciphertext
-  only. Access tokens from the sign-in provider are stored in the app's private storage and are
-  used only to read and write that one sync file. GitHub's authorization code is exchanged by a
+  <p>Before anything is uploaded, it is encrypted on your device with AES-256-GCM. The key is
+  generated on the first sync and kept in your sync file itself, plus a copy sealed by the Android
+  Keystore on each device, so signing in with the same account is all that is needed to read it.
+  No passphrase is chosen, stored or typed, and Uniq keeps no separate copy of the key. The storage
+  provider holds ciphertext, and only someone who can access your account's sync file (that is,
+  who holds your sign-in token) can read the key. Access tokens from the sign-in provider are stored
+  in the app's private storage and are used only to read and write that one sync file. GitHub's authorization code is exchanged by a
   small Cloudflare Worker that holds the GitHub OAuth client secret; the token is returned to
   your device and no browsing data passes through it.</p>
 

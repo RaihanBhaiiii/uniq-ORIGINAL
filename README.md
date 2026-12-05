@@ -39,11 +39,10 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - GitHub browser sign-in with OAuth authorization code + PKCE: approve Uniq on GitHub and return to the app automatically, with no device code to copy or paste. A Cloudflare Worker exchanges only the temporary authorization code; ordinary sync stays direct to GitHub.
 - Sign in with a code: a second option on the same screen that uses GitHub's device flow, which needs no client secret and no exchange service at all. Uniq shows a short code, GitHub approves it in any browser, and the app polls for the token (no Worker involved).
 - Sync categories with tombstones: Bookmarks, History (latest 1,000), Open Tabs, Passwords & Autofill, and Settings, merged by id and `updatedAt` so deletions propagate. Pushes are debounced by 3 seconds; pulls happen at startup, on window focus, and every 45 seconds.
-- Zero-knowledge password sync: a Sync Passphrase derives an AES-256-GCM key (PBKDF2-HMAC-SHA256) on the device, so only ciphertext reaches the Gist. The passphrase is never stored or uploaded.
+- No sync passphrase: the first sync creates a random AES-256-GCM key, keeps a copy sealed with the Android Keystore, and writes it into the account's private Gist manifest. Signing in with GitHub on any device is the only step; there is nothing to choose, remember or type.
 - Tabs from other devices lists open tabs per synced device, and Send to your devices (long-press the address bar) delivers a tab that opens on the target device.
 - The Devices screen lists this device and every other synced one with its platform, last-seen time and open tabs. Each entry can be removed: that writes a tombstone, pushes it, drops tabs queued for that device, and makes the removed device sign itself out on its next pull. Devices that stop syncing for 30 days drop off the list on their own.
-- Sync health shows only recorded facts: status, last synced, last upload, uploaded and downloaded size, device count, vault state, and the Gist link.
-- A recovery code wraps the sync passphrase under a 25-character code that is shown once, so a new device can unlock the vault without knowing the passphrase. Changing the passphrase discards the old code.
+- Sync health shows only recorded facts: status, last synced, last upload, uploaded and downloaded size, device count, passwords state, and the Gist link.
 - Uniq launcher icon: gradient tile with a white U, adaptive on Android 8+ and legacy PNGs on older devices.
 - Required app updates: each launch checks the Cloudflare Worker manifest using Semantic Versioning; an available newer version blocks the browser until its APK is downloaded and opened in Android's installer. Offline checks are ignored.
 - Open tabs and the active tab are saved on pause and restored on the next launch, so a restart does not lose your pages.
@@ -111,10 +110,9 @@ Data written to the Gist:
 - `devices` keyed by device id with `deviceName`, `platform`, `lastActiveAt`, `openTabs`
 - `sharedTabs` for Send to your devices
 - `settings` with theme, homepage, search engine, ad blocking, custom flags
-- `encryptedVault`, Base64 of salt + IV + AES-GCM ciphertext of `{ passwords, autofill }`
-- `recoveryWrap`, the passphrase encrypted under the account's recovery code (empty when no code is set)
+- `encryptedVault` (legacy), Base64 of salt + IV + AES-GCM ciphertext of `{ passwords, autofill }`
 
-Passwords are only uploaded after a Sync Passphrase is set. The passphrase itself is never uploaded in the clear: a recovery code created in Sync health wraps it under a code only the user holds, and without either the vault cannot be read. Bookmarks, history, and open tabs are stored in the private Gist as plain JSON, which is why the Gist is secret and account-scoped.
+Version 2 sync writes one file per collection (`bookmarks.enc`, `history.enc`, `tabs.enc`, `settings.enc`, `passwords.enc`) plus `uniq-sync-manifest.json`, which holds the device registry, the per-collection timestamps and the account's sync key. Every collection file is AES-256-GCM ciphertext. The key is generated on the first sync and stored in that manifest as well as sealed with the Android Keystore on each device, so GitHub sign-in is the only credential. Anyone who can read the private Gist (which needs the account's token) can read the key, so the Gist must stay secret and account-scoped.
 
 ## What is still missing
 

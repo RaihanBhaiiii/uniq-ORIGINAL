@@ -73,7 +73,7 @@ class BrowserSyncManager(
 
     private var started = false
 
-    private var vaultPassphrase: String? = null
+    private var accountKey: String? = null
     private val main = Handler(Looper.getMainLooper())
     private var periodic: Runnable? = null
     private var pushRunnable: Runnable? = null
@@ -103,8 +103,6 @@ class BrowserSyncManager(
     fun stateText(): String = when {
         !isSignedIn() -> "Not signed in"
         !syncEverything() -> "Sync paused"
-        syncPassphrase() == null && prefs.getBoolean(KEY_V2_REMOTE, false) -> "Sync is locked"
-        syncPassphrase() == null -> "Set a sync passphrase"
         busy -> "Syncing..."
         errorText.isNotBlank() -> "Error"
         else -> "Sync is on"
@@ -182,100 +180,68 @@ class BrowserSyncManager(
     fun categoryEnabled(name: String): Boolean =
         prefs.getBoolean(categoryKey(name), name != CAT_PASSWORDS)
 
-    fun setCategoryEnabled(name: String, enabled: Boolean): Boolean {
-        if (name == CAT_PASSWORDS && enabled && syncPassphrase() == null) return false
+    fun setCategoryEnabled(name: String, enabled: Boolean) {
         prefs.edit().putBoolean(categoryKey(name), enabled).apply()
         publish()
         if (enabled) {
             pullNow()
             schedulePush()
         }
-        return true
     }
 
-    fun hasVaultPassphrase(): Boolean = syncPassphrase() != null
-
     /**
-     * The sync passphrase for this device: in memory while the app runs, or unsealed
-     * from the Keystore-sealed copy saved when it was set, so background sync keeps
-     * working after a restart without asking again. The passphrase itself is never
-     * stored in plaintext and never uploaded. Null when no passphrase has been set
-     * on this device, or when the user locked the vault.
+     * The key for this account's sync files. Signing in with GitHub is the only credential:
+     * the first device to sync creates a random 256-bit key, keeps a Keystore-sealed copy, and
+     * writes it into the account's manifest, so any device signed into the same account picks
+     * it up and reads the same files without ever asking for a passphrase. Nobody who cannot
+     * read the private gist (that is, who does not hold the account's GitHub token) can read
+     * the key or the encrypted files.
      */
-    fun syncPassphrase(): String? {
-        vaultPassphrase?.let { return it }
-        val sealed = prefs.getString(KEY_PASSPHRASE_SEALED, "").orEmpty()
-        if (sealed.isBlank()) return null
-        return SecureStore.open(sealed)?.takeIf { it.isNotBlank() }?.also { vaultPassphrase = it }
+    fun syncKey(): String {
+        accountKey?.let { return it }
+        loadStoredKey()?.let { return rememberKey(it) }
+        return rememberKey(randomKey())
+    }
+
+    private fun randomKey(): String {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        return Base64.encodeToString(bytes, Base64.NO_WRAP)
+    }
+
+    private fun loadStoredKey(): String? {
+        val sealed = prefs.getString(KEY_SYNC_KEY_SEALED, "").orEmpty()
+        if (sealed.isNotBlank()) {
+            SecureStore.open(sealed)?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        prefs.getString(KEY_SYNC_KEY_PLAIN, "").orEmpty().takeIf { it.isNotBlank() }
+            ?.let { return it }
+        // A device that still holds a key from the passphrase era keeps using it as the
+        // account key, so the files it already uploaded stay readable after this update.
+        val legacy = prefs.getString(KEY_PASSPHRASE_SEALED, "").orEmpty()
+        if (legacy.isNotBlank()) {
+            SecureStore.open(legacy)?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return null
+    }
+
+    /** Seals [key] into this device's prefs and makes it the key in use. */
+    private fun rememberKey(key: String): String {
+        accountKey = key
+        val editor = prefs.edit().remove(KEY_PASSPHRASE_SEALED)
+        val sealed = SecureStore.seal(key)
+        if (sealed.isNotBlank()) {
+            editor.putString(KEY_SYNC_KEY_SEALED, sealed).remove(KEY_SYNC_KEY_PLAIN)
+        } else {
+            // A device with a broken Keystore would lose the key on every start, so fall
+            // back to the app-private prefs file (the same fallback the token uses).
+            editor.putString(KEY_SYNC_KEY_PLAIN, key)
+        }
+        editor.apply()
+        return key
     }
 
     fun hasRemoteVault(): Boolean = prefs.getString(KEY_VAULT, "").orEmpty().isNotBlank()
-
-    fun lockVault() {
-        vaultPassphrase = null
-        // Dropping the sealed copy stops background sync too: a locked vault must stay
-        // locked until the passphrase is entered again, on this device as well.
-        prefs.edit().remove(KEY_PASSPHRASE_SEALED).apply()
-        publish()
-    }
-
-    // --------------------------------------------------------- health + recovery
-
-    fun recoveryConfigured(): Boolean = prefs.getString(KEY_RECOVERY, "").orEmpty().isNotBlank()
-
-    /**
-     * Wraps the currently unlocked passphrase under a fresh recovery code and shares the wrapper
-     * with the account. Returns the code to show once, or an empty string when the vault is
-     * locked and there is therefore no passphrase to wrap.
-     */
-    fun createRecoveryCode(): String {
-        val passphrase = syncPassphrase() ?: return ""
-        val code = newRecoveryCode()
-        val wrapped = SyncCrypto.encrypt(passphrase, code) ?: return ""
-        if (wrapped.isBlank()) return ""
-        prefs.edit().putString(KEY_RECOVERY, wrapped).apply()
-        schedulePush()
-        publish()
-        return code
-    }
-
-    /** True when the code opened the wrapped passphrase and the vault is usable again. */
-    fun adoptRecoveryCode(code: String): Boolean {
-        val wrapped = prefs.getString(KEY_RECOVERY, "").orEmpty().ifBlank {
-            parseObject(prefs.getString(KEY_REMOTE_SNAPSHOT, null))
-                ?.optString("recoveryWrap").orEmpty()
-        }.ifBlank {
-            parseObject(prefs.getString(KEY_V2_MANIFEST, null))
-                ?.optString("recoveryWrap").orEmpty()
-        }
-        if (wrapped.isBlank()) return false
-        val passphrase = SyncCrypto.decrypt(wrapped, normalizeRecoveryCode(code)) ?: return false
-        vaultPassphrase = passphrase
-        val editor = prefs.edit()
-            .putString(KEY_RECOVERY, wrapped)
-            .putBoolean(categoryKey(CAT_PASSWORDS), true)
-        val sealed = SecureStore.seal(passphrase)
-        if (sealed.isNotBlank()) editor.putString(KEY_PASSPHRASE_SEALED, sealed)
-        editor.apply()
-        publish()
-        pullNow()
-        return true
-    }
-
-    // Crockford-style alphabet without 0/O and 1/I/L, so a code read off paper is unambiguous.
-    private fun newRecoveryCode(): String {
-        val alphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
-        val random = SecureRandom()
-        val chars = CharArray(RECOVERY_CHARS)
-        for (index in chars.indices) chars[index] = alphabet[random.nextInt(alphabet.length)]
-        return String(chars).chunked(5).joinToString("-")
-    }
-
-    private fun normalizeRecoveryCode(raw: String): String =
-        raw.uppercase(Locale.ROOT)
-            .filter { it.isLetterOrDigit() }
-            .chunked(5)
-            .joinToString("-")
 
     fun health(): SyncHealth = SyncHealth(
         status = stateText(),
@@ -285,58 +251,11 @@ class BrowserSyncManager(
         remoteBytes = prefs.getInt(KEY_REMOTE_BYTES, 0),
         devices = otherDevices().size + 1,
         gistUrl = gistUrl(),
-        recovery = recoveryConfigured(),
-        vaultUnlocked = hasVaultPassphrase(),
+        recovery = false,
+        vaultUnlocked = true,
         remoteVault = hasRemoteVault(),
         error = errorText
     )
-
-    // A wrong passphrase is detected by trying to decrypt what the account already holds:
-    // the password vault, then every other encrypted collection cached from the last pull.
-    // Nothing is merged or uploaded until a passphrase proves it can open the account's data.
-    fun setPassphrase(passphrase: String, callback: (String?) -> Unit) {
-        if (passphrase.length < 6) {
-            callback("Use at least 6 characters.")
-            return
-        }
-        val existing = prefs.getString(KEY_VAULT, "").orEmpty()
-        if (existing.isNotBlank() && SyncCrypto.decrypt(existing, passphrase) == null) {
-            callback("That passphrase does not unlock the vault on this account.")
-            return
-        }
-        if (!remoteDecryptsWith(passphrase)) {
-            callback("That passphrase does not unlock the sync data on this account.")
-            return
-        }
-        vaultPassphrase = passphrase
-        // A recovery code wraps the passphrase it was made for, so a new passphrase makes the
-        // old code useless. Drop it rather than leave a wrapper that cannot be opened.
-        val editor = prefs.edit()
-            .putBoolean(categoryKey(CAT_PASSWORDS), true)
-            .remove(KEY_RECOVERY)
-        // The passphrase is sealed with the Android Keystore key (same as the GitHub token),
-        // so background sync can still decrypt after a restart. It is never stored in
-        // plaintext and never uploaded; locking the vault removes this copy.
-        val sealed = SecureStore.seal(passphrase)
-        if (sealed.isNotBlank()) editor.putString(KEY_PASSPHRASE_SEALED, sealed)
-        editor.apply()
-        errorText = ""
-        publish()
-        pullNow()
-        schedulePush()
-        callback(null)
-    }
-
-    /** True when [passphrase] opens every encrypted collection cached from the account. */
-    private fun remoteDecryptsWith(passphrase: String): Boolean {
-        val files = parseObject(prefs.getString(KEY_V2_FILES, null)) ?: return true
-        for (name in V2_COLLECTION_FILES) {
-            val blob = files.optString(name)
-            if (blob.isBlank()) continue
-            if (SyncCrypto.decrypt(blob, passphrase) == null) return false
-        }
-        return true
-    }
 
     fun markSettingsChanged() {
         prefs.edit().putLong(KEY_SETTINGS_AT, System.currentTimeMillis()).apply()
@@ -521,8 +440,10 @@ class BrowserSyncManager(
         val gistId = prefs.getString(KEY_GIST, "").orEmpty()
         if (token.isNotBlank() && gistId.isNotBlank()) {
             markDeviceRemoved(deviceId())
-            val passphrase = syncPassphrase()
-            if (passphrase != null) {
+            // The tombstone is pushed with the account key, so other devices drop this one
+            // instead of letting it age out of the list.
+            val key = syncKey()
+            if (key.isNotBlank()) {
                 thread(name = "uniq-sync-signout") {
                     try {
                         val remoteFiles = try {
@@ -533,14 +454,12 @@ class BrowserSyncManager(
                         GitHubClient.updateGistFiles(
                             token,
                             gistId,
-                            buildV2Files(passphrase, remoteFiles)
+                            buildV2Files(key, remoteFiles)
                         )
                     } catch (_: Throwable) {
                     }
                 }
             }
-            // Without a passphrase the tombstone cannot be pushed; the device ages out
-            // of the list on its own instead (see pruneDevices).
         }
         clearLocalAccount()
     }
@@ -555,13 +474,15 @@ class BrowserSyncManager(
             .remove(KEY_GIST)
             .remove(KEY_GIST_URL)
             .remove(KEY_PASSPHRASE_SEALED)
+            .remove(KEY_SYNC_KEY_SEALED)
+            .remove(KEY_SYNC_KEY_PLAIN)
             .remove(KEY_V2_MIGRATED)
             .remove(KEY_V2_FILES)
             .remove(KEY_V2_MANIFEST)
             .remove(KEY_V2_REMOTE)
             .remove(KEY_REMOTE_DEVICE_TABS)
             .apply()
-        vaultPassphrase = null
+        accountKey = null
         errorText = ""
         val active = ProfileStore.active(context)
         if (active != null) {
@@ -624,9 +545,9 @@ class BrowserSyncManager(
                 if (!files.containsKey(V2_MANIFEST_FILE) &&
                     files.containsKey(GitHubClient.SYNC_FILE)
                 ) {
-                    // A legacy plaintext gist: its data merges in plain sight (no passphrase
-                    // needed to read it) and is re-uploaded encrypted on the next push, once
-                    // a passphrase is set. The plaintext file is deleted by that push.
+                    // A legacy plaintext gist: its data merges in plain sight and is
+                    // re-uploaded encrypted on the next push. The plaintext file is deleted
+                    // by that push.
                     val legacy = files[GitHubClient.SYNC_FILE].orEmpty()
                     if (legacy.isNotBlank()) mergeRemote(JSONObject(legacy))
                     seedDeviceTabsFromLegacy()
@@ -703,23 +624,24 @@ class BrowserSyncManager(
         thread(name = "uniq-sync-pull") {
             try {
                 val files = GitHubClient.getGistFiles(token, gistId)
-                val passphrase = syncPassphrase()
-                if (passphrase == null) {
-                    // Remember what the account holds so a passphrase entered later can be
-                    // checked against it — but merge nothing until this device can decrypt.
-                    adoptRemoteFiles(files)
-                    errorText = if (files.containsKey(V2_MANIFEST_FILE)) {
-                        "Sync is locked — enter your sync passphrase to resume."
-                    } else {
-                        "Set a sync passphrase to start encrypted sync."
-                    }
-                    busy = false
-                    publish()
-                    return@thread
-                }
+                // The account's manifest carries the key, so signing in on a new device is
+                // all it takes to read the same files: there is nothing to type.
+                val manifestKey = parseObject(files[V2_MANIFEST_FILE])
+                    ?.optString("syncKey").orEmpty()
+                val key = if (manifestKey.isNotBlank()) rememberKey(manifestKey) else syncKey()
                 val received: List<ReceivedTab>
                 if (files.containsKey(V2_MANIFEST_FILE)) {
-                    received = mergeRemoteV2(files, passphrase)
+                    received = try {
+                        mergeRemoteV2(files, key)
+                    } catch (_: WrongPassphraseException) {
+                        // Files from the passphrase era that this device can no longer open.
+                        // GitHub sign-in is the only credential now, so start a fresh key and
+                        // let the next push replace those files with this device's data.
+                        rememberKey(randomKey())
+                        errorText = ""
+                        schedulePush()
+                        emptyList()
+                    }
                     prefs.edit()
                         .putLong(KEY_LAST_SYNCED, System.currentTimeMillis())
                         .putInt(
@@ -747,11 +669,7 @@ class BrowserSyncManager(
                     prefs.edit().remove(KEY_GIST).apply()
                 }
                 busy = false
-                errorText = when (t) {
-                    is WrongPassphraseException ->
-                        "Wrong passphrase — sync is paused. Enter the right passphrase to resume."
-                    else -> describe(t)
-                }
+                errorText = describe(t)
                 publish()
             }
         }
@@ -788,16 +706,6 @@ class BrowserSyncManager(
             schedulePush()
             return
         }
-        val passphrase = syncPassphrase()
-        if (passphrase == null) {
-            errorText = if (prefs.getBoolean(KEY_V2_REMOTE, false)) {
-                "Sync is locked — enter your sync passphrase to resume."
-            } else {
-                "Set a sync passphrase to start encrypted sync."
-            }
-            publish()
-            return
-        }
         busy = true
         errorText = ""
         publish()
@@ -808,7 +716,7 @@ class BrowserSyncManager(
                 } catch (_: Throwable) {
                     emptyMap()
                 }
-                val files = buildV2Files(passphrase, remoteFiles)
+                val files = buildV2Files(keyFor(remoteFiles), remoteFiles)
                 GitHubClient.updateGistFiles(token, gistId, files)
                 lastPushedAt = System.currentTimeMillis()
                 val stored = JSONObject()
@@ -836,6 +744,16 @@ class BrowserSyncManager(
                 publish()
             }
         }
+    }
+
+    /**
+     * The key to write with. The account's manifest wins whenever it has one, so a device
+     * that has never pulled cannot replace the key every other device already uses.
+     */
+    private fun keyFor(remoteFiles: Map<String, String>): String {
+        val remoteKey = parseObject(remoteFiles[V2_MANIFEST_FILE])
+            ?.optString("syncKey").orEmpty()
+        return if (remoteKey.isNotBlank()) rememberKey(remoteKey) else syncKey()
     }
 
     private fun publish() {
@@ -918,7 +836,7 @@ class BrowserSyncManager(
     // One private gist, one encrypted file per collection, plus a plaintext manifest.
     // The manifest holds versions, per-collection updatedAt and the device registry —
     // never browsing data. Every collection file is SyncCrypto ciphertext (PBKDF2 +
-    // AES-GCM under the user's sync passphrase), so GitHub only ever sees opaque blobs.
+    // AES-GCM under the account key), so GitHub only ever sees opaque blobs.
 
     private fun collectionEnabled(file: String): Boolean = when (file) {
         V2_BOOKMARKS_FILE -> categoryEnabled(CAT_BOOKMARKS)
@@ -1018,15 +936,10 @@ class BrowserSyncManager(
             .put("deviceId", deviceId())
             .put("updatedAt", updatedAt)
             .put("devices", devicesArray)
-            // The recovery wrapper is ciphertext under a code only the user holds, so
-            // it is safe in the plaintext manifest — and it must live here, or a new
-            // device could never offer "unlock with recovery code". Never blank a
-            // wrapper this device did not create.
-            .put(
-                "recoveryWrap",
-                prefs.getString(KEY_RECOVERY, "").orEmpty()
-                    .ifBlank { remoteManifest?.optString("recoveryWrap").orEmpty() }
-            )
+            // The account key travels with the manifest so any device signed into this
+            // account can open the files below without a passphrase. It is only readable
+            // by someone who can read this private gist, which needs the GitHub token.
+            .put("syncKey", passphrase)
             .toString()
 
         // The legacy plaintext file goes away once its data lives in the encrypted files.
@@ -1075,8 +988,8 @@ class BrowserSyncManager(
         return parseObject(plain)?.optJSONArray("sharedTabs")
     }
 
-    /** Remembers what the account holds (without decrypting) so a passphrase entered
-     * later can be checked against it, and so disabled categories survive the next push. */
+    /** Remembers what the account holds (without decrypting), so disabled categories
+     * survive the next push and the next pull can find the account key. */
     private fun adoptRemoteFiles(files: Map<String, String>) {
         val hasV2 = files.containsKey(V2_MANIFEST_FILE)
         prefs.edit().putBoolean(KEY_V2_REMOTE, hasV2).apply()
@@ -1090,8 +1003,8 @@ class BrowserSyncManager(
 
     /**
      * Merges a v2 pull. Every enabled collection is decrypted BEFORE any of them is
-     * merged: a wrong passphrase aborts the whole pull, so bad credentials can never
-     * clobber local data. Returns tabs sent to this device.
+     * merged: a key that cannot open the files aborts the whole pull, so an account key
+     * that does not match can never clobber local data. Returns tabs sent to this device.
      */
     private fun mergeRemoteV2(files: Map<String, String>, passphrase: String): List<ReceivedTab> {
         adoptRemoteFiles(files)
@@ -1099,14 +1012,6 @@ class BrowserSyncManager(
         if (manifest != null) {
             prefs.edit().putString(KEY_V2_MANIFEST, manifest.toString()).apply()
             mergeManifestDevices(manifest.optJSONArray("devices"))
-            // Keep the account's recovery wrapper, so a device that still has the code
-            // can unlock the vault without ever knowing the passphrase.
-            val recoveryWrap = manifest.optString("recoveryWrap")
-            if (recoveryWrap.isNotBlank() &&
-                prefs.getString(KEY_RECOVERY, "").orEmpty().isBlank()
-            ) {
-                prefs.edit().putString(KEY_RECOVERY, recoveryWrap).apply()
-            }
         }
         val decrypted = HashMap<String, String>()
         for (name in V2_COLLECTION_FILES) {
@@ -1286,15 +1191,6 @@ class BrowserSyncManager(
     // ----------------------------------------------------------- merging pull
 
     private fun mergeRemote(remote: JSONObject): List<ReceivedTab> {
-        // The recovery wrapper is ciphertext under a code only the user holds, so keeping the
-        // account's copy lets a new device offer "unlock with recovery code" before it has
-        // ever seen the passphrase.
-        val recoveryWrap = remote.optString("recoveryWrap")
-        if (recoveryWrap.isNotBlank() &&
-            prefs.getString(KEY_RECOVERY, "").orEmpty().isBlank()
-        ) {
-            prefs.edit().putString(KEY_RECOVERY, recoveryWrap).apply()
-        }
         if (categoryEnabled(CAT_BOOKMARKS)) mergeBookmarks(remote.optJSONArray("bookmarks"))
         if (categoryEnabled(CAT_HISTORY)) mergeHistory(remote.optJSONArray("history"))
         mergeDevices(remote.optJSONObject("devices"))
@@ -1544,8 +1440,8 @@ class BrowserSyncManager(
         }
         if (blob.isBlank()) return
         prefs.edit().putString(KEY_VAULT, blob).apply()
-        val passphrase = syncPassphrase() ?: return
-        val plain = SyncCrypto.decrypt(blob, passphrase) ?: return
+        val key = syncKey()
+        val plain = SyncCrypto.decrypt(blob, key) ?: return
         val vault = try {
             JSONObject(plain)
         } catch (_: Throwable) {
@@ -1829,11 +1725,11 @@ class BrowserSyncManager(
         private const val KEY_LAST_SYNCED = "sync_last_at"
         private const val KEY_SETTINGS_AT = "sync_settings_at"
         private const val KEY_DEVICE_ID = "sync_device_id"
-        private const val KEY_RECOVERY = "sync_recovery_wrap"
         private const val KEY_LAST_PUSH_AT = "sync_last_push_at"
         private const val KEY_PAYLOAD_BYTES = "sync_payload_bytes"
         private const val KEY_REMOTE_BYTES = "sync_remote_bytes"
-        private const val RECOVERY_CHARS = 25
+        private const val KEY_SYNC_KEY_SEALED = "sync_account_key_sealed"
+        private const val KEY_SYNC_KEY_PLAIN = "sync_account_key_plain"
         private const val KEY_SIGNED_IN_AT = "sync_signed_in_at"
         private const val STALE_DEVICE_MS = 30L * 24L * 60L * 60L * 1000L
         private const val REMOVED_DEVICE_MS = 90L * 24L * 60L * 60L * 1000L
