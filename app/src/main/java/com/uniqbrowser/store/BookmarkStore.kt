@@ -96,17 +96,24 @@ class BookmarkStore(context: Context) {
     fun upsert(entry: SavedPageEntry) {
         ensureMigrated()
         val db = helper.writableDatabase
+        // INSERT OR IGNORE + UPDATE instead of UPSERT: ON CONFLICT ... DO UPDATE needs
+        // SQLite 3.24, which Android 7-9 (API 24-28) do not ship. On those devices the
+        // statement threw, so a saved bookmark was never written.
         db.execSQL(
-            "INSERT INTO $TABLE " +
+            "INSERT OR IGNORE INTO $TABLE " +
                 "(id, kind, title, url, time, updated_at, deleted, sort_order) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
-                "ON CONFLICT(id, kind) DO UPDATE SET " +
-                "title = excluded.title, url = excluded.url, time = excluded.time, " +
-                "updated_at = excluded.updated_at, deleted = excluded.deleted, " +
-                "sort_order = excluded.sort_order",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             arrayOf<Any>(
                 entry.id, entry.kind, entry.title, entry.url, entry.time,
                 entry.updatedAt, if (entry.deleted) 1 else 0, entry.position
+            )
+        )
+        db.execSQL(
+            "UPDATE $TABLE SET title = ?, url = ?, time = ?, updated_at = ?, " +
+                "deleted = ?, sort_order = ? WHERE id = ? AND kind = ?",
+            arrayOf<Any>(
+                entry.title, entry.url, entry.time, entry.updatedAt,
+                if (entry.deleted) 1 else 0, entry.position, entry.id, entry.kind
             )
         )
     }

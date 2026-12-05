@@ -257,6 +257,9 @@ class BrowserActivity : Activity() {
     private var pageImmersive = false
     private var toolbarAnimator: ValueAnimator? = null
     private var toolbarAnimating = false
+    // Bumped for every chrome slide so a cancelled animator's end callback cannot settle
+    // the bar after a newer slide has taken over.
+    private var toolbarTransitionId = 0
     private var hideAccum = 0
     private var ignoreTopReset = false
     private var activeOverlay: View? = null
@@ -2096,17 +2099,9 @@ class BrowserActivity : Activity() {
         topBar.post {
             if (!::topBar.isInitialized) return@post
             topBarHeight = topBar.height
-            if (standaloneMode) {
-                pageArea.setPadding(0, 0, 0, 0)
-                return@post
-            }
             // Settle the chrome only while no slide is running, otherwise this pending
             // layout would fight the scroll animation.
-            if (!toolbarAnimating) {
-                pageArea.setPadding(0, if (toolbarHidden) 0 else topBarHeight, 0, 0)
-                pageArea.getChildAt(0)?.translationY = 0f
-                topBar.translationY = if (toolbarHidden) -topBarHeight.toFloat() else 0f
-            }
+            if (!toolbarAnimating) settleChrome()
         }
     }
 
@@ -3904,10 +3899,8 @@ class BrowserActivity : Activity() {
         topBar.post {
             if (!::topBar.isInitialized) return@post
             topBarHeight = topBar.height
-            if (standaloneMode || toolbarAnimating) return@post
-            pageArea.setPadding(0, if (toolbarHidden) 0 else topBarHeight, 0, 0)
-            topBar.translationY = if (toolbarHidden) -topBarHeight.toFloat() else 0f
-            pageArea.getChildAt(0)?.translationY = 0f
+            if (toolbarAnimating) return@post
+            settleChrome()
         }
     }
 
@@ -4008,22 +4001,14 @@ class BrowserActivity : Activity() {
         pageImmersive = false
         if (topBar.visibility != View.VISIBLE) {
             topBar.visibility = View.VISIBLE
-            topBar.translationY = 0f
+            topBar.alpha = 1f
         }
-        val page = pageArea.getChildAt(0)
-        if (toolbarHidden && page != null && !toolbarAnimating) {
+        if (toolbarHidden) {
+            // Slide it back in rather than snapping it into place.
             setToolbarHidden(false)
-            return
-        }
-        if (toolbarHidden || toolbarAnimating || topBar.translationY != 0f) {
-            toolbarAnimator?.cancel()
-            toolbarAnimating = false
-            toolbarHidden = false
-            topBar.translationY = 0f
-            if (page != null) {
-                page.translationY = 0f
-                if (topBarHeight > 0) pageArea.setPadding(0, topBarHeight, 0, 0)
-            }
+        } else if (!toolbarAnimating && (topBar.translationY != 0f ||
+                pageArea.getChildAt(0)?.translationY != 0f)) {
+            settleChrome()
         }
     }
 
@@ -4053,74 +4038,133 @@ class BrowserActivity : Activity() {
         val page = pageArea.getChildAt(0) ?: return
         toolbarHidden = hidden
         hideAccum = 0
+        // Stop a slide that is still running, then start the new one from one clean
+        // state. The bar and the page are driven by the same animator below, so they
+        // can no longer drift apart (the old code used two springs with different
+        // damping, which made the page dip away from the bar).
+        val transition = ++toolbarTransitionId
         toolbarAnimator?.cancel()
-        toolbarAnimating = true
-        if (hidden) {
-            pageArea.setPadding(0, 0, 0, 0)
-            page.translationY = topBarHeight.toFloat()
-            topBar.translationY = 0f
-        } else {
-            pageArea.setPadding(0, topBarHeight, 0, 0)
-            page.translationY = -topBarHeight.toFloat()
-            topBar.translationY = -topBarHeight.toFloat()
-        }
-        if (MotionKit.animationsEnabled(this, prefs)) {
-            MotionKit.springToolbar(topBar, if (hidden) -topBarHeight.toFloat() else 0f) {
-                page.translationY = 0f
-                topBar.translationY = if (toolbarHidden) -topBarHeight.toFloat() else 0f
-                toolbarAnimating = false
-            }
-            MotionKit.springBack(page, DynamicAnimation.TRANSLATION_Y)
+        toolbarAnimator = null
+        toolbarAnimating = false
+        val height = topBarHeight.toFloat()
+        if (!MotionKit.animationsEnabled(this, prefs)) {
+            page.translationY = 0f
+            settleChrome()
             return
         }
+        // The page's reserved strip changes once per slide, at the start of a reveal or
+        // the end of a hide, instead of on every frame. Re-laying out the WebView while
+        // it slid was what made long pages jump as the bar moved. Both views continue
+        // from where they actually are, so reversing mid-slide never snaps backwards.
+        val pageTopOnScreen = pageArea.paddingTop + page.translationY
+        pageArea.setPadding(0, topBarHeight, 0, 0)
+        val fromPage = pageTopOnScreen - height
+        val fromBar = topBar.translationY
+        page.translationY = fromPage
+        toolbarAnimating = true
         toolbarAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             // Chrome's bar leaves quickly and returns a touch more gently, without
             // bouncing past the edge of the screen.
             duration = if (hidden) 180L else 200L
             interpolator = DecelerateInterpolator(if (hidden) 1.6f else 1.1f)
             addUpdateListener { animator ->
+                if (transition != toolbarTransitionId) return@addUpdateListener
                 val t = animator.animatedFraction
-                if (hidden) {
-                    topBar.translationY = -topBarHeight * t
-                    page.translationY = topBarHeight * (1f - t)
-                } else {
-                    topBar.translationY = -topBarHeight * (1f - t)
-                    page.translationY = -topBarHeight * (1f - t)
-                }
+                val end = if (hidden) -height else 0f
+                topBar.translationY = fromBar + (end - fromBar) * t
+                page.translationY = fromPage + (end - fromPage) * t
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
-                    page.translationY = 0f
-                    topBar.translationY = if (toolbarHidden) -topBarHeight.toFloat() else 0f
+                    if (transition != toolbarTransitionId) return
                     toolbarAnimating = false
+                    toolbarAnimator = null
+                    page.translationY = 0f
+                    topBar.translationY = if (toolbarHidden) -height else 0f
+                    pageArea.setPadding(0, if (toolbarHidden) 0 else topBarHeight, 0, 0)
                 }
             })
             start()
         }
     }
 
-    // Panels open and close at once: a scrim that fades in and a card that slides up
-    // only delay the list the reader asked for, and closing should not wait for a
-    // fade-out before the page is usable again.
+    // Resting state for the current [toolbarHidden] value: the page's top edge sits at
+    // the bar's bottom edge while the bar is shown, and at the top of the screen while
+    // it is hidden. Used whenever no slide is running so padding and offsets never
+    // disagree.
+    private fun settleChrome() {
+        if (!::topBar.isInitialized || standaloneMode) return
+        val height = topBarHeight
+        pageArea.setPadding(0, if (toolbarHidden) 0 else height, 0, 0)
+        pageArea.getChildAt(0)?.translationY = 0f
+        topBar.translationY = if (toolbarHidden) -height.toFloat() else 0f
+    }
+
+    // Every panel eases in: the scrim fades and the card rises a few dp into place. The
+    // WebView underneath is untouched, so this cannot disturb page scrolling.
     private fun showOverlay(overlay: View) {
-        activeOverlay?.let { previous -> if (previous !== overlay) root.removeView(previous) }
-        activeOverlay = overlay
-        overlay.alpha = 1f
-        if (overlay is ViewGroup && MotionKit.animationsEnabled(this, prefs)) {
-            // Children are faded in after the overlay is attached; stagger needs
-            // laid-out children, so run it on the next frame.
-            overlay.post { MotionKit.staggeredFadeIn(overlay) }
+        activeOverlay?.let { previous ->
+            if (previous !== overlay) {
+                previous.animate().cancel()
+                try {
+                    root.removeView(previous)
+                } catch (_: Throwable) {
+                }
+            }
         }
+        activeOverlay = overlay
+        overlay.isClickable = true
+        val panel = (overlay as? ViewGroup)?.getChildAt(0)
+        val animate = MotionKit.animationsEnabled(this, prefs)
+        overlay.alpha = if (animate) 0f else 1f
         root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        if (!animate) return
+        if (panel != null) panel.translationY = dp(18).toFloat()
+        overlay.animate()
+            .alpha(1f)
+            .setDuration(180L)
+            .setInterpolator(DecelerateInterpolator(1.6f))
+            .withEndAction { overlay.alpha = 1f }
+            .start()
+        panel?.animate()
+            ?.translationY(0f)
+            ?.setDuration(220L)
+            ?.setInterpolator(DecelerateInterpolator(1.5f))
+            ?.start()
     }
 
     private fun hideOverlay(overlay: View) {
         if (activeOverlay === overlay) activeOverlay = null
-        overlay.isClickable = false
-        try {
-            root.removeView(overlay)
-        } catch (_: Throwable) {
+        // Swallow taps on the fading panel so a second tap cannot reach the page behind
+        // it, but do not run the close action again.
+        overlay.setOnClickListener(null)
+        overlay.isClickable = true
+        val animate = MotionKit.animationsEnabled(this, prefs) && overlay.isAttachedToWindow
+        if (!animate) {
+            try {
+                root.removeView(overlay)
+            } catch (_: Throwable) {
+            }
+            return
         }
+        overlay.animate().cancel()
+        val panel = (overlay as? ViewGroup)?.getChildAt(0)
+        panel?.animate()?.cancel()
+        overlay.animate()
+            .alpha(0f)
+            .setDuration(140L)
+            .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f))
+            .withEndAction {
+                try {
+                    root.removeView(overlay)
+                } catch (_: Throwable) {
+                }
+            }
+            .start()
+        panel?.animate()
+            ?.translationY(dp(14).toFloat())
+            ?.setDuration(140L)
+            ?.start()
     }
 
     private fun showTabSwitcher() {
@@ -5629,6 +5673,9 @@ class BrowserActivity : Activity() {
 
     private fun clearHistory() {
         historyStore.clear()
+        // Tell sync the clear happened, and push the now-empty history so other
+        // devices converge instead of this one silently re-downloading it.
+        sync?.schedulePush()
     }
 
     private fun relativeTime(time: Long): String {
@@ -7233,7 +7280,9 @@ class BrowserActivity : Activity() {
             return
         }
         fullscreenCallback = callback
+        toolbarTransitionId++
         toolbarAnimator?.cancel()
+        toolbarAnimator = null
         toolbarAnimating = false
         toolbarHidden = false
         hideAccum = 0
@@ -7557,7 +7606,9 @@ class BrowserActivity : Activity() {
     // The account and sign-in screens are full windows of their own: they draw their own
     // headers, so the browser toolbar must not sit above them.
     private fun showFullScreenPage(page: View) {
+        toolbarTransitionId++
         toolbarAnimator?.cancel()
+        toolbarAnimator = null
         toolbarAnimating = false
         toolbarHidden = false
         hideAccum = 0
@@ -7569,6 +7620,17 @@ class BrowserActivity : Activity() {
         pageArea.removeAllViews()
         pageArea.setPadding(0, 0, 0, 0)
         pageArea.addView(page, FrameLayout.LayoutParams(-1, -1))
+        // Ease the full-window page in instead of flashing a new screen.
+        if (MotionKit.animationsEnabled(this, prefs)) {
+            page.alpha = 0f
+            page.translationX = dp(22).toFloat()
+            page.animate()
+                .alpha(1f)
+                .translationX(0f)
+                .setDuration(200L)
+                .setInterpolator(DecelerateInterpolator(1.5f))
+                .start()
+        }
     }
 
     private fun openAccountPage() {
@@ -7585,12 +7647,27 @@ class BrowserActivity : Activity() {
     }
 
     private fun closeAccountPage() {
-        if (accountPageView == null) return
+        val page = accountPageView ?: return
         accountPageView = null
         topBar.visibility = if (standaloneMode) View.GONE else View.VISIBLE
         topBar.translationY = 0f
         toolbarHidden = false
         hideAccum = 0
+        // The account page had the full window, so the page padding was cleared. Put
+        // the toolbar strip back before the browser page is shown again, otherwise the
+        // first page drawn after closing sits underneath the toolbar.
+        settleChrome()
+        if (MotionKit.animationsEnabled(this, prefs) && page.isAttachedToWindow) {
+            page.animate()
+                .alpha(0f)
+                .translationX(dp(18).toFloat())
+                .setDuration(140L)
+                .withEndAction {
+                    if (page.parent != null) renderActiveTab()
+                }
+                .start()
+            return
+        }
         renderActiveTab()
     }
 

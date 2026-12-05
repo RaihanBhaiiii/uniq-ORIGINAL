@@ -61,14 +61,20 @@ class HistoryStore(context: Context) {
         ensureMigrated()
         val label = title.ifBlank { url }
         val db = helper.writableDatabase
+        val now = System.currentTimeMillis()
         db.beginTransaction()
         try {
+            // INSERT OR IGNORE + UPDATE instead of UPSERT: ON CONFLICT ... DO UPDATE
+            // needs SQLite 3.24, which Android 7-9 (API 24-28) do not ship, so every
+            // visit on those devices threw and history was silently never saved.
             db.execSQL(
-                "INSERT INTO $TABLE (url, title, time, visit_count) VALUES (?, ?, ?, 1) " +
-                    "ON CONFLICT(url) DO UPDATE SET " +
-                    "title = excluded.title, time = excluded.time, " +
-                    "visit_count = $TABLE.visit_count + 1",
-                arrayOf<Any>(url, label, System.currentTimeMillis())
+                "INSERT OR IGNORE INTO $TABLE (url, title, time, visit_count) VALUES (?, ?, ?, 1)",
+                arrayOf<Any>(url, label, now)
+            )
+            db.execSQL(
+                "UPDATE $TABLE SET title = ?, time = ?, visit_count = visit_count + 1 " +
+                    "WHERE url = ?",
+                arrayOf<Any>(label, now, url)
             )
             db.execSQL(
                 "DELETE FROM $TABLE WHERE url NOT IN " +
@@ -149,9 +155,16 @@ class HistoryStore(context: Context) {
         return helper.writableDatabase.delete(TABLE, "url = ?", arrayOf(url)) > 0
     }
 
-    /** Removes all history. */
+    /**
+     * When the reader last cleared history. Sync must not merge remote visits older
+     * than this back in, otherwise a cleared history reappears on the next pull.
+     */
+    fun clearedAt(): Long = prefs.getLong(KEY_CLEARED_AT, 0L)
+
+    /** Removes all history and remembers when it was cleared for the sync merge. */
     fun clear() {
         ensureMigrated()
+        prefs.edit().putLong(KEY_CLEARED_AT, System.currentTimeMillis()).apply()
         helper.writableDatabase.delete(TABLE, null, null)
     }
 
@@ -290,6 +303,9 @@ class HistoryStore(context: Context) {
 
         /** Legacy SharedPreferences key (BrowserActivity.KEY_HISTORY). */
         const val LEGACY_KEY = "history"
+
+        /** Prefs key holding the time history was last cleared. */
+        const val KEY_CLEARED_AT = "history_cleared_at"
 
         /** Per-profile database file, mirroring ProfileStore.prefsName(). */
         fun databaseName(context: Context): String {

@@ -1347,6 +1347,9 @@ class BrowserSyncManager(
 
     private fun mergeHistory(remote: JSONArray?) {
         if (remote == null) return
+        // Visits recorded before the reader last cleared history must not be merged
+        // back from the gist, or clearing history only lasted until the next pull.
+        val clearedAt = historyStore.clearedAt()
         val byId = HashMap<String, JSONObject>()
         historyStore.load().forEach { entry ->
             byId[stableId("h", entry.url)] = JSONObject()
@@ -1361,6 +1364,7 @@ class BrowserSyncManager(
             if (url.isBlank()) continue
             val id = item.optString("id").ifBlank { stableId("h", url) }
             val visitedAt = item.optLong("visitedAt")
+            if (visitedAt <= clearedAt) continue
             val existing = byId[id]
             val existingTime = existing?.optLong("time") ?: 0L
             if (existing == null || visitedAt > existingTime) {
