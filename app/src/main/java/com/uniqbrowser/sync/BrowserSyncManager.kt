@@ -8,6 +8,7 @@ import android.os.Looper
 import android.text.format.DateUtils
 import android.util.Base64
 import com.uniqbrowser.SecureStore
+import com.uniqbrowser.core.RustCore
 import com.uniqbrowser.store.BookmarkStore
 import com.uniqbrowser.store.HistoryStore
 import org.json.JSONArray
@@ -1307,6 +1308,33 @@ class BrowserSyncManager(
     private fun mergeBookmarks(remote: JSONArray?) {
         if (remote == null) return
         val local = readBookmarks()
+        // The merge runs in the Rust core; the Kotlin implementation below stays as the
+        // fallback for builds where libuniqcore is unavailable.
+        val rustMerged = RustCore.mergeBookmarks(local.toString(), remote.toString())
+        if (rustMerged != null) {
+            val array = parseArray(rustMerged)
+            val entries = mutableListOf<BookmarkStore.SavedPageEntry>()
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val url = item.optString("url")
+                if (url.isBlank()) continue
+                val time = item.optLong("time")
+                entries.add(
+                    BookmarkStore.SavedPageEntry(
+                        id = item.optString("id").ifBlank { "bm_" + url.hashCode().toString(16) },
+                        title = item.optString("title"),
+                        url = url,
+                        time = time,
+                        updatedAt = item.optLong("updatedAt").takeIf { it > 0L } ?: time,
+                        deleted = item.optBoolean("deleted"),
+                        kind = BookmarkStore.Kind.BOOKMARK,
+                        position = index
+                    )
+                )
+            }
+            bookmarkStore.replace(BookmarkStore.Kind.BOOKMARK, entries)
+            return
+        }
         val byId = LinkedHashMap<String, JSONObject>()
         for (index in 0 until local.length()) {
             val item = local.optJSONObject(index) ?: continue
@@ -1350,6 +1378,41 @@ class BrowserSyncManager(
         // Visits recorded before the reader last cleared history must not be merged
         // back from the gist, or clearing history only lasted until the next pull.
         val clearedAt = historyStore.clearedAt()
+        // The merge runs in the Rust core; the Kotlin implementation below stays as the
+        // fallback for builds where libuniqcore is unavailable.
+        val localJson = JSONArray()
+        historyStore.load().forEach { entry ->
+            localJson.put(
+                JSONObject()
+                    .put("id", stableId("h", entry.url))
+                    .put("url", entry.url)
+                    .put("title", entry.title)
+                    .put("time", entry.time)
+                    .put("visits", entry.visitCount)
+            )
+        }
+        val rustMerged = RustCore.mergeHistory(
+            localJson.toString(), remote.toString(), clearedAt, HISTORY_LIMIT
+        )
+        if (rustMerged != null) {
+            val array = parseArray(rustMerged)
+            val entries = mutableListOf<HistoryStore.HistoryEntry>()
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val url = item.optString("url")
+                if (url.isBlank()) continue
+                entries.add(
+                    HistoryStore.HistoryEntry(
+                        title = item.optString("title"),
+                        url = url,
+                        time = item.optLong("time"),
+                        visitCount = item.optInt("visits", 1).coerceAtLeast(1)
+                    )
+                )
+            }
+            historyStore.replace(entries)
+            return
+        }
         val byId = HashMap<String, JSONObject>()
         historyStore.load().forEach { entry ->
             byId[stableId("h", entry.url)] = JSONObject()

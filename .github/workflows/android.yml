@@ -56,6 +56,12 @@ jobs:
         working-directory: native-adblock
         run: cargo ndk -t arm64-v8a -t armeabi-v7a --platform 24 -o ../app/src/main/jniLibs build --release
 
+      - name: Test and build the Rust core
+        working-directory: rust-core
+        run: |
+          cargo test
+          cargo ndk -t arm64-v8a -t armeabi-v7a --platform 24 -o ../app/src/main/jniLibs build --release
+
       - name: Run unit tests
         run: gradle :app:testDebugUnitTest
 

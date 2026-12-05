@@ -1,0 +1,8 @@
+# Android 15+ devices can run on 16 KB memory pages, and Play requires every 64-bit
+# native library to be aligned for that. NDK 27 still links 4 KB-aligned shared objects
+# unless it is told otherwise, so raise the maximum page size for the 64-bit ABI here.
+#
+# The 32-bit ABI keeps its 4 KB layout on purpose: devices on 16 KB pages are 64-bit
+# only, and armv7 loaders stay in their 4 KB world.
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
