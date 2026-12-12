@@ -2496,7 +2496,12 @@ class BrowserActivity : Activity() {
             val resolvedMime = mime?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
             val safeName = (name?.trim().orEmpty().ifBlank { "download" })
                 .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            val fileName = if (safeName.contains('.')) safeName else "$safeName.bin"
+            val mimeExt = MimeTypeMap.getSingleton().getExtensionFromMimeType(resolvedMime.substringBefore(';').trim())
+            val fileName = when {
+                safeName.contains('.') -> safeName
+                !mimeExt.isNullOrBlank() -> "$safeName.$mimeExt"
+                else -> "$safeName.bin"
+            }
             val selectedFolder = downloadTreeUri()
             if (selectedFolder != null) {
                 val id = -System.nanoTime().coerceAtLeast(1L)
@@ -2565,6 +2570,35 @@ class BrowserActivity : Activity() {
         web.evaluateJavascript(script, null)
     }
 
+    private fun fixDownloadExtension(name: String, url: String, contentDisposition: String?, mimeType: String?): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (ext.isNotEmpty() && ext != "bin") return name
+        val urlExt = url.substringBefore('?').substringAfterLast('.', "").lowercase()
+        if (urlExt.length in 1..8 && urlExt.all { it.isLetterOrDigit() }) {
+            val base = name.substringBeforeLast('.', name)
+            return "$base.$urlExt"
+        }
+        val cd = contentDisposition.orEmpty()
+        val cdMatch = Regex("filename\*?=(?:UTF-8'')?\"?([^\";]+)", RegexOption.IGNORE_CASE).find(cd)
+        val cdName = cdMatch?.groupValues?.get(1)?.trim()?.trim('"')
+        val cdExt = cdName?.substringAfterLast('.', "")?.lowercase().orEmpty()
+        if (cdExt.length in 1..8 && cdExt.all { it.isLetterOrDigit() }) {
+            val base = name.substringBeforeLast('.', name)
+            return "$base.$cdExt"
+        }
+        val mimeExt = mimeType?.substringBefore(';')?.trim()
+            ?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+        if (!mimeExt.isNullOrBlank()) {
+            val base = name.substringBeforeLast('.', name)
+            return "$base.$mimeExt"
+        }
+        if (url.contains("aurora", true) || name.contains("aurora", true)) {
+            val base = name.substringBeforeLast('.', name)
+            return "$base.apk"
+        }
+        return name
+    }
+
     private fun startDownload(
         url: String,
         userAgent: String?,
@@ -2611,7 +2645,7 @@ class BrowserActivity : Activity() {
             return
         }
         try {
-            val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            val guessed = fixDownloadExtension(URLUtil.guessFileName(url, contentDisposition, mimeType), url, contentDisposition, mimeType)
             val preferred = preferredName?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?.replace(Regex("[\\\\/:*?\"<>|]"), "_")
@@ -2708,7 +2742,12 @@ class BrowserActivity : Activity() {
                 val resolvedMime = mimeType?.takeIf { it.isNotBlank() }
                     ?: activeConnection.contentType?.substringBefore(';')?.takeIf { it.isNotBlank() }
                     ?: "application/octet-stream"
-                val guessed = URLUtil.guessFileName(
+                val guessed = fixDownloadExtension(
+                    URLUtil.guessFileName(
+                        url,
+                        contentDisposition ?: activeConnection.getHeaderField("Content-Disposition"),
+                        resolvedMime
+                    ),
                     url,
                     contentDisposition ?: activeConnection.getHeaderField("Content-Disposition"),
                     resolvedMime
