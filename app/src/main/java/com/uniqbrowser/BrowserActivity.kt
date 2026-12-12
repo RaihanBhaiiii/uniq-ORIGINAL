@@ -44,6 +44,7 @@ import android.text.Spanned
 import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
+import android.util.Base64
 import android.util.LruCache
 import android.view.Gravity
 import android.view.KeyEvent
@@ -186,6 +187,7 @@ class BrowserActivity : Activity() {
         var documentStartReady: Boolean = false,
         val scrollByUrl: MutableMap<String, Int> = HashMap(),
         var icon: Bitmap? = null,
+        var thumbnail: Bitmap? = null,
         val incognito: Boolean = false,
         var group: String = "",
         var lastActive: Long = System.currentTimeMillis()
@@ -2401,7 +2403,13 @@ class BrowserActivity : Activity() {
                 }
             }
             setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-                startDownload(url, userAgent, contentDisposition, mimeType)
+                if (url.startsWith("blob:") || url.startsWith("data:")) {
+                    // WebView cannot hand blob/data URLs to DownloadManager; fetch them in
+                    // page JS and send the bytes to native instead.
+                    fetchBlobForDownload(url, mimeType)
+                } else {
+                    startDownload(url, userAgent, contentDisposition, mimeType)
+                }
             }
         }.also { tab.webView = it }
     }
@@ -2476,6 +2484,87 @@ class BrowserActivity : Activity() {
         ).show()
     }
 
+    private fun saveBlobDownload(base64: String, mime: String?, name: String?) {
+        if (Build.VERSION.SDK_INT < 29 &&
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            Toast.makeText(this, "Storage permission needed to save downloads", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            val bytes = Base64.decode(base64.substringAfter(",", base64), Base64.DEFAULT)
+            val resolvedMime = mime?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+            val safeName = (name?.trim().orEmpty().ifBlank { "download" })
+                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            val fileName = if (safeName.contains('.')) safeName else "$safeName.bin"
+            val selectedFolder = downloadTreeUri()
+            if (selectedFolder != null) {
+                val id = -System.nanoTime().coerceAtLeast(1L)
+                updateCustomDownload(DownloadInfo(id, fileName, DownloadManager.STATUS_RUNNING, 0, resolvedMime, null))
+                Toast.makeText(this, "Download started", Toast.LENGTH_SHORT).show()
+                customDownloadQueue.execute {
+                    try {
+                        val parent = DocumentsContract.buildDocumentUriUsingTree(
+                            selectedFolder,
+                            DocumentsContract.getTreeDocumentId(selectedFolder)
+                        )
+                        val createdUri = DocumentsContract.createDocument(contentResolver, parent, resolvedMime, fileName)
+                            ?: error("Could not create a file")
+                        contentResolver.openOutputStream(createdUri, "w")?.use { it.write(bytes) }
+                            ?: error("Could not write")
+                        updateCustomDownload(DownloadInfo(id, fileName, DownloadManager.STATUS_SUCCESSFUL, 100, resolvedMime, createdUri))
+                    } catch (_: Throwable) {
+                        updateCustomDownload(DownloadInfo(id, fileName, DownloadManager.STATUS_FAILED, 0, resolvedMime, null))
+                        runOnUiThread { Toast.makeText(this@BrowserActivity, "Could not save download", Toast.LENGTH_LONG).show() }
+                    }
+                }
+                return
+            }
+            // Default public Downloads folder via MediaStore.
+            val values = android.content.ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
+                if (Build.VERSION.SDK_INT >= 29) {
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+            }
+            val collection = if (Build.VERSION.SDK_INT >= 29) MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            else MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val uri = contentResolver.insert(collection, values) ?: error("Could not create")
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            if (Build.VERSION.SDK_INT >= 29) {
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+            }
+            Toast.makeText(this, "Download saved", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Could not save download", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun fetchBlobForDownload(url: String, mimeType: String?) {
+        val web = tabs.getOrNull(activeTab)?.webView ?: return
+        val script = """
+            (function(){
+              try {
+                var u = ${org.json.JSONObject.quote(url)};
+                fetch(u).then(function(r){ return r.blob(); }).then(function(b){
+                  var reader = new FileReader();
+                  reader.onloadend = function(){
+                    var base64 = (reader.result || '').toString().split(',')[1] || '';
+                    if (window.UniqChrome && window.UniqChrome.downloadBlob) {
+                      window.UniqChrome.downloadBlob(base64, b.type || ${org.json.JSONObject.quote(mimeType ?: "")}, 'download');
+                    }
+                  };
+                  reader.readAsDataURL(b);
+                }).catch(function(e){});
+              } catch(e) {}
+            })();
+        """.trimIndent()
+        web.evaluateJavascript(script, null)
+    }
+
     private fun startDownload(
         url: String,
         userAgent: String?,
@@ -2483,6 +2572,10 @@ class BrowserActivity : Activity() {
         mimeType: String?,
         preferredName: String? = null
     ) {
+        if (url.startsWith("blob:") || url.startsWith("data:")) {
+            fetchBlobForDownload(url, mimeType)
+            return
+        }
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
             Toast.makeText(this, "This link can't be downloaded", Toast.LENGTH_SHORT).show()
             return
@@ -2988,6 +3081,31 @@ class BrowserActivity : Activity() {
             };
             window.addEventListener('scroll', report, true);
             document.addEventListener('scroll', report, true);
+            // Intercept blob:/data: downloads and links with a download attribute, since
+            // WebView cannot hand those URLs to DownloadManager.
+            document.addEventListener('click', function(e){
+              try {
+                var a = e.target && e.target.closest ? e.target.closest('a') : null;
+                if (!a) return;
+                var href = a.getAttribute('href') || a.href || '';
+                var isBlob = href.indexOf('blob:') === 0 || href.indexOf('data:') === 0;
+                var hasDownload = a.hasAttribute('download');
+                if (!isBlob && !hasDownload) return;
+                e.preventDefault();
+                e.stopPropagation();
+                fetch(href).then(function(r){ return r.blob(); }).then(function(b){
+                  var reader = new FileReader();
+                  reader.onloadend = function(){
+                    var base64 = (reader.result || '').toString().split(',')[1] || '';
+                    var name = a.getAttribute('download') || 'download';
+                    if (window.UniqChrome && window.UniqChrome.downloadBlob) {
+                      window.UniqChrome.downloadBlob(base64, b.type || '', name);
+                    }
+                  };
+                  reader.readAsDataURL(b);
+                }).catch(function(){});
+              } catch(err) {}
+            }, true);
             setInterval(check, 700);
             check();
           } catch(e) {}
@@ -4015,6 +4133,7 @@ class BrowserActivity : Activity() {
     private fun onPageScroll(delta: Float, atTop: Boolean) {
         if (topBarHeight == 0 || !::topBar.isInitialized) return
         if (fullscreenHolder != null || pageImmersive) return
+        if (toolbarAnimating) return
         if (!::address.isInitialized) return
         // Screens that own the bar keep it out of the scroll path: the keyboard is up, a
         // panel is open, the find row is showing or the account page replaced the browser.
@@ -4320,6 +4439,21 @@ class BrowserActivity : Activity() {
             ?.start()
     }
 
+    private fun captureWebView(web: WebView): Bitmap? {
+        return try {
+            val w = web.width.takeIf { it > 0 } ?: return null
+            val h = web.height.takeIf { it > 0 } ?: return null
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            web.draw(canvas)
+            val scaled = Bitmap.createScaledBitmap(bmp, 400, 240, true)
+            if (scaled !== bmp) bmp.recycle()
+            scaled
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun showTabSwitcher() {
         val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
         val panel = LinearLayout(this).apply {
@@ -4444,7 +4578,10 @@ class BrowserActivity : Activity() {
             addView(cleanupRow)
         }, LinearLayout.LayoutParams(-1, -2))
 
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val list = android.widget.GridLayout(this).apply {
+            columnCount = 2
+            orientation = android.widget.GridLayout.HORIZONTAL
+        }
         var renderList: () -> Unit = {}
 
         fun refreshGroupChips() {
@@ -4486,9 +4623,9 @@ class BrowserActivity : Activity() {
                 val tab = entry.value
                 val inactive = tab.url.isNotBlank() && now - tab.lastActive > INACTIVE_TAB_MS
                 val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(14), dp(12), dp(4), dp(12))
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.TOP
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
                     background = rounded(if (index == activeTab) raised else surface, dp(14))
                     alpha = if (inactive) 0.62f else 1f
                     isClickable = true
@@ -4542,19 +4679,33 @@ class BrowserActivity : Activity() {
                     ellipsize = TextUtils.TruncateAt.END
                     setPadding(0, dp(3), 0, 0)
                 }, LinearLayout.LayoutParams(-1, -2))
-                tab.icon?.let { icon ->
+                val thumb = tab.thumbnail
+                if (thumb != null) {
                     card.addView(ImageView(this).apply {
-                        setImageBitmap(icon)
-                        scaleType = ImageView.ScaleType.FIT_CENTER
-                    }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) })
+                        setImageBitmap(thumb)
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                    }, LinearLayout.LayoutParams(-1, dp(96)).apply { bottomMargin = dp(8) })
+                } else {
+                    tab.icon?.let { icon ->
+                        card.addView(ImageView(this).apply {
+                            setImageBitmap(icon)
+                            scaleType = ImageView.ScaleType.FIT_CENTER
+                        }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) })
+                    }
                 }
-                card.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
-                card.addView(glyphButton("\u2715") {
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+                row.addView(glyphButton("\u2715") {
                     closeTab(index)
                     hideOverlay(overlay)
                     if (tabs.isNotEmpty()) showTabSwitcher()
-                }, LinearLayout.LayoutParams(dp(40), dp(40)))
-                list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+                }, LinearLayout.LayoutParams(dp(32), dp(32)))
+                card.addView(row, LinearLayout.LayoutParams(-1, -2))
+                val lp = android.widget.GridLayout.LayoutParams(
+                    android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f),
+                    android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f)
+                ).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
+                list.addView(card, lp)
             }
             if (visible.isEmpty()) {
                 list.addView(TextView(this).apply {
@@ -4574,6 +4725,9 @@ class BrowserActivity : Activity() {
             }
         })
 
+        tabs.forEach { t ->
+            if (t.thumbnail == null && t.webView != null) t.thumbnail = captureWebView(t.webView!!)
+        }
         refreshGroupChips()
         renderList()
 
@@ -7122,6 +7276,16 @@ class BrowserActivity : Activity() {
         @JavascriptInterface
         fun setImmersive(active: Boolean) {
             runOnUiThread { setPageImmersive(active) }
+        }
+
+        @JavascriptInterface
+        fun downloadBlob(base64: String?, mime: String?, name: String?) {
+            val data = base64.orEmpty().trim()
+            if (data.isBlank()) return
+            runOnUiThread {
+                if (isFinishing) return@runOnUiThread
+                saveBlobDownload(data, mime, name)
+            }
         }
 
         @JavascriptInterface

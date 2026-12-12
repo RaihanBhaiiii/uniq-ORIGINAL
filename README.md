@@ -11,6 +11,11 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Sync & downloads: background sync every 15 minutes (WorkManager), Wi-Fi-only downloads, download speed display, and automatic filename dedup.
 - Under the hood: SQLite history/bookmark/tab-session stores with migration from SharedPreferences (tab sessions migrate in 1.4.0; history/bookmark migration activates in 1.5 once sync reads the new stores), pure-Kotlin helpers with unit tests, and a documented Room/Compose path for later.
 
+## What's new in 1.6.3
+
+- The auto-hiding top bar no longer shakes when it is caught halfway between shown and hidden: scroll events no longer cancel a running settle animation, and tab cards now show a page thumbnail in a two-column grid.
+- Blob and data: URLs can now be downloaded, along with links that carry a download attribute; their bytes are saved through the same path as other downloads.
+
 ## What's new in 1.6.2
 
 - The auto-hiding top bar no longer shakes while scrolling: the page is moved by translation instead of re-laying out the WebView on every frame, and the padding is reconciled only when the bar reaches a resting state.
