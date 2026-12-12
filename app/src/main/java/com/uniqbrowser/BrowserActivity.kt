@@ -260,6 +260,10 @@ class BrowserActivity : Activity() {
     // Top controls, exactly as Chromium keeps them: the offset is 0 while the bar is fully
     // shown and -topBarHeight once it is gone.
     private var topControlsOffset = 0f
+    // Padding of pageArea that stays fixed during a drag or a settle animation, so the
+    // WebView is not re-laid-out on every frame (that was the shaking). It is changed only
+    // when the bar reaches a resting state.
+    private var controlsBasePadding = 0
     private var controlsScrollBeginOffset = 0f
     private var controlsScrollDelta = 0f
     // TopControlsState in Chromium: 0 = both (free to hide or show), 1 = shown (a scroll
@@ -894,6 +898,7 @@ class BrowserActivity : Activity() {
                 // Installed site: show the page only, with no browser chrome.
                 topBar.visibility = View.GONE
                 topBarHeight = 0
+                controlsBasePadding = 0
                 pageArea.setPadding(0, 0, 0, 0)
                 suggestPanel.visibility = View.GONE
             }
@@ -4051,6 +4056,8 @@ class BrowserActivity : Activity() {
         resetTopControlsAnimation()
         controlsScrollDelta = 0f
         controlsScrollBeginOffset = topControlsOffset
+        // Freeze the page padding for this gesture so the WebView is not re-laid-out.
+        controlsBasePadding = pageArea.paddingTop
     }
 
     // ScrollBy() in top_controls_manager.cc.
@@ -4110,10 +4117,10 @@ class BrowserActivity : Activity() {
         if (standaloneMode || fullscreenHolder != null) return
         topBar.translationY = offset
         val page = pageArea.getChildAt(0)
-        if (page != null && page.translationY != 0f) page.translationY = 0f
-        // ContentTopOffset(): the page's top edge sits at the bar's visible bottom edge.
-        val padding = Math.round(height + offset)
-        if (pageArea.paddingTop != padding) pageArea.setPadding(0, padding, 0, 0)
+        // Keep the page's top edge glued to the bar's visible bottom edge, but move it
+        // by translation instead of re-laying-out the WebView on every frame: the padding
+        // (controlsBasePadding) stays fixed for the whole gesture or animation.
+        if (page != null) page.translationY = height + offset - controlsBasePadding
         toolbarHidden = offset <= -height + 0.5f
     }
 
@@ -4125,8 +4132,16 @@ class BrowserActivity : Activity() {
         val target = if (show) 0f else -height
         if (target == topControlsOffset) return
         resetTopControlsAnimation()
+        // Freeze the padding for the whole slide; it is reconciled once at the end.
+        controlsBasePadding = pageArea.paddingTop
         if (!MotionKit.animationsEnabled(this, prefs)) {
-            setControlsTopOffset(target)
+            controlsBasePadding = if (show) topBarHeight else 0
+            pageArea.setPadding(0, controlsBasePadding, 0, 0)
+            topControlsOffset = target
+            topBar.translationY = target
+            val page = pageArea.getChildAt(0)
+            if (page != null) page.translationY = 0f
+            toolbarHidden = !show
             return
         }
         val id = controlsAnimationId
@@ -4145,9 +4160,14 @@ class BrowserActivity : Activity() {
                     if (id != controlsAnimationId) return
                     controlsAnimation = null
                     toolbarAnimating = false
-                    setControlsTopOffset(target)
+                    // Reconcile to the resting representation: padding carries the position,
+                    // translations go back to zero, with no per-frame re-layout.
+                    controlsBasePadding = if (target == 0f) topBarHeight else 0
+                    pageArea.setPadding(0, controlsBasePadding, 0, 0)
+                    topControlsOffset = target
+                    topBar.translationY = target
                     val page = pageArea.getChildAt(0)
-                    if (page != null && page.translationY != 0f) page.translationY = 0f
+                    if (page != null) page.translationY = 0f
                 }
             })
         }
@@ -4173,7 +4193,13 @@ class BrowserActivity : Activity() {
         if (target == topControlsOffset) return
         if (animate) setupAnimation(shown) else {
             resetTopControlsAnimation()
-            setControlsTopOffset(target)
+            controlsBasePadding = if (shown) topBarHeight else 0
+            pageArea.setPadding(0, controlsBasePadding, 0, 0)
+            topControlsOffset = target
+            topBar.translationY = target
+            val page = pageArea.getChildAt(0)
+            if (page != null) page.translationY = 0f
+            toolbarHidden = !shown
         }
     }
 
@@ -4221,6 +4247,8 @@ class BrowserActivity : Activity() {
         scrollSequenceActive = false
         controlsScrollDelta = 0f
         if (topBarHeight <= 0) return
+        controlsBasePadding = if (toolbarHidden) 0 else topBarHeight
+        pageArea.setPadding(0, controlsBasePadding, 0, 0)
         applyTopControlsOffset(if (toolbarHidden) -controlsHeight else 0f)
         controlsScrollBeginOffset = topControlsOffset
     }
@@ -7409,6 +7437,7 @@ class BrowserActivity : Activity() {
         scrollSequenceActive = false
         toolbarHidden = false
         topControlsOffset = 0f
+        controlsBasePadding = 0
         controlsPermittedState = 0
         hideRefreshIndicator()
         topBar.visibility = View.GONE
@@ -7469,6 +7498,7 @@ class BrowserActivity : Activity() {
             topBar.translationY = 0f
             toolbarHidden = false
             topControlsOffset = 0f
+            controlsBasePadding = topBarHeight
             controlsPermittedState = 0
             if (topBarHeight > 0) pageArea.setPadding(0, topBarHeight, 0, 0)
             pageArea.getChildAt(0)?.translationY = 0f
@@ -7735,6 +7765,7 @@ class BrowserActivity : Activity() {
         scrollSequenceActive = false
         toolbarHidden = false
         topControlsOffset = 0f
+        controlsBasePadding = 0
         controlsPermittedState = 0
         topBar.translationY = 0f
         topBar.visibility = View.GONE
