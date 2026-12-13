@@ -2600,7 +2600,7 @@ class BrowserActivity : Activity() {
             return "$base.$urlExt"
         }
         val cd = contentDisposition.orEmpty()
-        val cdMatch = Regex("filename\*?=(?:UTF-8'')?\"?([^\";]+)", RegexOption.IGNORE_CASE).find(cd)
+        val cdMatch = Regex("filename\\*?=(?:UTF-8'')?\"?([^\";]+)", RegexOption.IGNORE_CASE).find(cd)
         val cdName = cdMatch?.groupValues?.get(1)?.trim()?.trim('"')
         val cdExt = cdName?.substringAfterLast('.', "")?.lowercase().orEmpty()
         if (cdExt.length in 1..8 && cdExt.all { it.isLetterOrDigit() }) {
