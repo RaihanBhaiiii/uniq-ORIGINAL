@@ -11,6 +11,11 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Sync & downloads: background sync every 15 minutes (WorkManager), Wi-Fi-only downloads, download speed display, and automatic filename dedup.
 - Under the hood: SQLite history/bookmark/tab-session stores with migration from SharedPreferences (tab sessions migrate in 1.4.0; history/bookmark migration activates in 1.5 once sync reads the new stores), pure-Kotlin helpers with unit tests, and a documented Room/Compose path for later.
 
+## What's new in 1.6.5
+
+- The tab switcher now shows two cards on each line, like Chrome, and every card has a large page picture with a title strip below it. The cards keep their shape on any screen size, and the grid no longer squeezes a card into a thin strip.
+- Cards animate: they scale and fade in with a short delay, a close shrinks the card out, and an odd last card stays at half width.
+
 ## What's new in 1.6.4
 
 - Blob downloads now save on Android 9 and older: the app asks for the storage permission instead of dropping the file, and the old MediaStore.Downloads call that crashed there is replaced by a direct write to Downloads.
@@ -78,7 +83,7 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 
 The app reads `https://uniq-browser.tipuraihanff.workers.dev/` at startup. The Worker should return JSON with `latestVersion`, `releaseNotes`, and `downloadUrl`. For a release, increase both `versionName` and `versionCode` in `app/build.gradle.kts`, publish the APK, and update the Worker values. The APK URL must be publicly downloadable over HTTPS, point to this app, and use the same signing key as the installed app. Android will still ask the user to confirm APK installation and may ask them to allow Uniq to install apps.
 
-The app version in this source is `1.6.4` (`versionCode` 15). The live Worker still advertises `1.2.1`, and its `downloadUrl` remains a placeholder; the Worker has not been changed. To test a forced upgrade after installing `1.6.0`, publish a Worker version higher than `1.6.1` and set a working APK URL.
+The app version in this source is `1.6.5` (`versionCode` 16). The live Worker still advertises `1.2.1`, and its `downloadUrl` remains a placeholder; the Worker has not been changed. To test a forced upgrade after installing `1.6.0`, publish a Worker version higher than `1.6.1` and set a working APK URL.
 
 ## Build and test
 

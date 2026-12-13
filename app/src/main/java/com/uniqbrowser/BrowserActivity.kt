@@ -4670,9 +4670,17 @@ class BrowserActivity : Activity() {
             addView(cleanupRow)
         }, LinearLayout.LayoutParams(-1, -2))
 
-        val list = android.widget.GridLayout(this).apply {
-            columnCount = 2
-            orientation = android.widget.GridLayout.HORIZONTAL
+        // Chrome shows two cards per line. Build the rows by hand: a weight in a
+        // GridLayout row spec made the cards collapse into a thin unreadable strip,
+        // so each row is a plain LinearLayout that splits the width into two halves.
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(2), 0, dp(10))
+        }
+
+        fun afterClose() {
+            hideOverlay(overlay)
+            if (tabs.isNotEmpty()) showTabSwitcher()
         }
         var renderList: () -> Unit = {}
 
@@ -4710,16 +4718,25 @@ class BrowserActivity : Activity() {
             }
             countLabel.text = if (visible.size == tabs.size) "${tabs.size} open"
             else "${visible.size} of ${tabs.size} shown"
+            // Card width on screen decides the thumbnail height, so every card
+            // keeps the same shape on any screen size.
+            val cardWidth = ((resources.displayMetrics.widthPixels - dp(40)) / 2)
+                .coerceAtLeast(dp(120))
+            val thumbHeight = (cardWidth * 1.15f).toInt()
+            var currentRow: LinearLayout? = null
             visible.forEachIndexed { position, entry ->
                 val index = entry.index
                 val tab = entry.value
                 val inactive = tab.url.isNotBlank() && now - tab.lastActive > INACTIVE_TAB_MS
+                val title = tab.title.ifBlank {
+                    if (tab.incognito) "New incognito tab" else "New tab"
+                }
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.TOP
-                    setPadding(dp(10), dp(10), dp(10), dp(10))
-                    background = rounded(if (index == activeTab) raised else surface, dp(14))
-                    alpha = if (inactive) 0.62f else 1f
+                    background = rounded(if (index == activeTab) raised else surface, dp(12))
+                    clipToOutline = true
+                    elevation = dp(if (index == activeTab) 4 else 1).toFloat()
                     isClickable = true
                     setOnClickListener {
                         val target = tabs[index]
@@ -4742,62 +4759,98 @@ class BrowserActivity : Activity() {
                         true
                     }
                 }
-                if (MotionKit.animationsEnabled(this, prefs)) {
-                    if (!inactive) MotionKit.animateTabCardEntrance(card, position)
-                    MotionKit.attachSwipeToClose(card, onClose = {
-                        closeTab(index)
-                        hideOverlay(overlay)
-                        if (tabs.isNotEmpty()) showTabSwitcher()
-                    })
+
+                // Big page picture at the top of the card, like Chrome.
+                val shotWrap = FrameLayout(this).apply {
+                    background = rounded(if (darkMode) Color.rgb(40, 42, 46) else Color.rgb(241, 243, 244), dp(12))
+                    clipToOutline = true
                 }
-                val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                val title = tab.title.ifBlank {
-                    if (tab.incognito) "New incognito tab" else "New tab"
+                val thumb = tab.thumbnail
+                if (thumb != null) {
+                    shotWrap.addView(ImageView(this).apply {
+                        setImageBitmap(thumb)
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                    }, FrameLayout.LayoutParams(-1, thumbHeight))
+                } else {
+                    shotWrap.addView(TextView(this).apply {
+                        text = title.trim().take(1).uppercase(Locale.ROOT)
+                        textSize = 32f
+                        setTextColor(muted)
+                        gravity = Gravity.CENTER
+                    }, FrameLayout.LayoutParams(-1, thumbHeight))
                 }
-                labels.addView(TextView(this).apply {
+                card.addView(shotWrap, LinearLayout.LayoutParams(-1, thumbHeight))
+
+                // Title strip under the picture: favicon, truncated title, close.
+                val titleRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(8), dp(4), dp(8))
+                }
+                tab.icon?.let { icon ->
+                    titleRow.addView(ImageView(this).apply {
+                        setImageBitmap(icon)
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                    }, LinearLayout.LayoutParams(dp(16), dp(16)).apply { rightMargin = dp(7) })
+                }
+                titleRow.addView(TextView(this).apply {
                     text = title +
                         (if (tab.group.isNotBlank()) "  ·  " + tab.group else "") +
                         (if (inactive) "  ·  Inactive" else "")
-                    textSize = 14f
-                    setTextColor(fg)
+                    textSize = 12.5f
+                    setTextColor(if (inactive) muted else fg)
                     setSingleLine(true)
                     ellipsize = TextUtils.TruncateAt.END
-                }, LinearLayout.LayoutParams(-1, -2))
-                labels.addView(TextView(this).apply {
-                    text = tab.url.ifBlank { if (tab.incognito) "Incognito" else "New tab" }
-                    textSize = 12f
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                titleRow.addView(TextView(this).apply {
+                    text = "\u2715"
+                    textSize = 15f
                     setTextColor(muted)
-                    setSingleLine(true)
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding(0, dp(3), 0, 0)
-                }, LinearLayout.LayoutParams(-1, -2))
-                val thumb = tab.thumbnail
-                if (thumb != null) {
-                    card.addView(ImageView(this).apply {
-                        setImageBitmap(thumb)
-                        scaleType = ImageView.ScaleType.CENTER_CROP
-                    }, LinearLayout.LayoutParams(-1, dp(96)).apply { bottomMargin = dp(8) })
-                } else {
-                    tab.icon?.let { icon ->
-                        card.addView(ImageView(this).apply {
-                            setImageBitmap(icon)
-                            scaleType = ImageView.ScaleType.FIT_CENTER
-                        }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) })
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                    setOnClickListener {
+                        if (MotionKit.animationsEnabled(this@BrowserActivity, prefs)) {
+                            card.animate().cancel()
+                            card.animate()
+                                .alpha(0f).scaleX(0.8f).scaleY(0.8f)
+                                .setDuration(150L)
+                                .setInterpolator(android.view.animation.AccelerateInterpolator(1.5f))
+                                .withEndAction {
+                                    closeTab(index)
+                                    afterClose()
+                                }
+                                .start()
+                        } else {
+                            closeTab(index)
+                            afterClose()
+                        }
                     }
+                }, LinearLayout.LayoutParams(dp(30), dp(30)))
+                card.addView(titleRow, LinearLayout.LayoutParams(-1, -2))
+
+                if (MotionKit.animationsEnabled(this, prefs)) {
+                    if (!inactive) MotionKit.animateTabCardEntrance(card, position % 8)
+                    MotionKit.attachSwipeToClose(card, onClose = {
+                        closeTab(index)
+                        afterClose()
+                    })
                 }
-                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-                row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
-                row.addView(glyphButton("\u2715") {
-                    closeTab(index)
-                    hideOverlay(overlay)
-                    if (tabs.isNotEmpty()) showTabSwitcher()
-                }, LinearLayout.LayoutParams(dp(32), dp(32)))
-                card.addView(row, LinearLayout.LayoutParams(-1, -2))
-                val lp = android.widget.GridLayout.LayoutParams(
-                    android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f),
-                    android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f)
-                ).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
-                list.addView(card, lp)
+
+                // Two cards per line; a new row starts on every even position.
+                if (position % 2 == 0) {
+                    val newRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    list.addView(newRow, LinearLayout.LayoutParams(-1, -2).apply {
+                        setMargins(dp(12), dp(4), dp(12), dp(4))
+                    })
+                    currentRow = newRow
+                }
+                currentRow?.addView(card, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    if (position % 2 == 0) rightMargin = dp(4) else leftMargin = dp(4)
+                })
+            }
+            // An odd last card keeps its half width instead of stretching full width.
+            if (visible.size % 2 == 1) {
+                currentRow?.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
             }
             if (visible.isEmpty()) {
                 list.addView(TextView(this).apply {
