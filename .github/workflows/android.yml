@@ -9,11 +9,25 @@ on:
 permissions:
   contents: read
 
+# New push to a PR cancels the older PR run. main/manual runs are never cancelled.
+concurrency:
+  group: android-apk-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  build:
+  # Host-side Rust tests run in parallel with the APK build instead of in front of it.
+  # The release job waits for them, so a failing test still blocks publishing.
+  rust-tests:
+    name: Rust tests (${{ matrix.crate }})
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - crate: native-adblock
+            run: cargo test --manifest-path native-adblock/Cargo.toml --test blocking_smoke
+          - crate: rust-core
+            run: cd rust-core && cargo test
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -24,46 +38,84 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.11.1'
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Android SDK and NDK
-        uses: android-actions/setup-android@v3
+      - name: Cache Rust dependencies and build output
+        uses: Swatinem/rust-cache@v2
         with:
-          packages: platform-tools
+          workspaces: ${{ matrix.crate }}
+          key: tests-${{ matrix.crate }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Accept Android licenses and install build packages
-        run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - name: Run tests
+        run: ${{ matrix.run }}
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      signing_mode: ${{ steps.sign.outputs.mode }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
       - name: Install Rust targets
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
 
+      - name: Cache Rust dependencies and build output
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native-adblock
+            rust-core
+          key: android-ndk
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache cargo-ndk
+        id: cargo-ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ runner.os }}-v1
+
       - name: Install cargo-ndk
+        if: steps.cargo-ndk.outputs.cache-hit != 'true'
         run: cargo install cargo-ndk --locked
 
-      - name: Verify the ad blocker against bundled filter data
-        run: cargo test --manifest-path native-adblock/Cargo.toml --test blocking_smoke
+      - name: Install Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
 
-      - name: Build Android native libraries
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          accept-android-sdk-licenses: true
+
+      - name: Install Android build packages
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Build ad blocker native libraries
         working-directory: native-adblock
         run: cargo ndk -t arm64-v8a -t armeabi-v7a --platform 24 -o ../app/src/main/jniLibs build --release
 
-      - name: Test and build the Rust core
+      - name: Build Rust core native libraries
         working-directory: rust-core
-        run: |
-          cargo test
-          cargo ndk -t arm64-v8a -t armeabi-v7a --platform 24 -o ../app/src/main/jniLibs build --release
-
-      - name: Run unit tests
-        run: gradle :app:testDebugUnitTest
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a --platform 24 -o ../app/src/main/jniLibs build --release
 
       # Android 15+ devices can run on 16 KB memory pages and Play requires the 64-bit
       # libraries to be aligned for them. native-adblock/.cargo/config.toml raises the
@@ -83,13 +135,16 @@ jobs:
           done < <(find app/src/main/jniLibs/arm64-v8a -name '*.so')
           exit $failed
 
-      - name: Build release APK
-        run: gradle :app:assembleRelease
+      # One Gradle invocation: single startup/configuration. Tests still run first and
+      # a failing test still stops the build before the release APK.
+      - name: Unit tests and release APK
+        run: gradle :app:testDebugUnitTest :app:assembleRelease --build-cache
 
       # A persistent key means a new APK can update an existing install. The keystore is
       # stored base64-encoded in repository secrets; when the secrets are absent the build
       # still succeeds, but falls back to a throwaway per-run key.
       - name: Sign release APK
+        id: sign
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -103,7 +158,7 @@ jobs:
             printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$signing_key"
             store_password="$KEYSTORE_PASSWORD"
             key_password="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
-            echo "SIGNING_MODE=persistent" >> "$GITHUB_ENV"
+            echo "mode=persistent" >> "$GITHUB_OUTPUT"
             echo "Signed with the persistent release key." >> "$GITHUB_STEP_SUMMARY"
           else
             signing_key="$RUNNER_TEMP/uniq-browser-temporary.p12"
@@ -114,7 +169,7 @@ jobs:
               -storepass "$store_password" -keypass "$store_password" \
               -alias "$alias_name" -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Uniq Browser Temporary Release,O=Uniq Browser,C=US"
-            echo "SIGNING_MODE=temporary" >> "$GITHUB_ENV"
+            echo "mode=temporary" >> "$GITHUB_OUTPUT"
             echo "No ANDROID_KEYSTORE_BASE64/ANDROID_KEYSTORE_PASSWORD secret: signed with a temporary key, so this APK cannot update an existing install." >> "$GITHUB_STEP_SUMMARY"
           fi
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
@@ -126,13 +181,40 @@ jobs:
             app/build/outputs/apk/release/app-release.apk
           rm -f "$signing_key"
 
-      - name: Publish the signed APK as a GitHub Release asset
+      - name: Upload signed APK for release
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    needs: [build, rust-tests]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: latest-apk-release
+      cancel-in-progress: false
+    steps:
+      - name: Download signed APK
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-apk
+          path: apk
+
+      - name: Publish the signed APK as a GitHub Release asset
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNING_MODE: ${{ needs.build.outputs.signing_mode }}
         run: |
           set -euo pipefail
-          apk="app/build/outputs/apk/release/app-release.apk"
+          apk="apk/app-release.apk"
           test -s "$apk"
           tag="latest-apk"
           asset="$RUNNER_TEMP/uniq-browser.apk"
