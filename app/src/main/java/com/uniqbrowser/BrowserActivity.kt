@@ -278,6 +278,9 @@ class BrowserActivity : Activity() {
     private val controlsHandler = Handler(Looper.getMainLooper())
     private val controlsScrollEnd = Runnable { endScrollSequence() }
     private var ignoreTopReset = false
+    private var controlsTouchActive = false
+    private var controlsSuppressScrollUntil = 0L
+    private var lastInnerScrollAt = 0L
     private var activeOverlay: View? = null
     private var forceUpdateOverlay: View? = null
     private var forceUpdateInfo: AppUpdateInfo? = null
@@ -297,6 +300,7 @@ class BrowserActivity : Activity() {
     private var pullRefreshing = false
     private var pullStartY = 0f
     private var pullDistance = 0f
+    private var pullStartX = 0f
 
     private var pendingDownload: Array<String?>? = null
     private var pendingBlobDownload: Array<String?>? = null
@@ -2991,22 +2995,39 @@ class BrowserActivity : Activity() {
         val indicator = refreshIndicator ?: return
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                pullTracking = !pullRefreshing && !view.canScrollVertically(-1)
+                pullTracking = !pullRefreshing && view.scrollY <= 0 && !view.canScrollVertically(-1)
+                pullStartX = event.x
                 pullStartY = event.y
                 pullDistance = 0f
                 pullRevealOnly = toolbarHidden
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!pullTracking) return
-                pullDistance = (event.y - pullStartY).coerceAtLeast(0f)
+                val now = android.os.SystemClock.uptimeMillis()
+                if (view.scrollY > 0 || view.canScrollVertically(-1) || now - lastInnerScrollAt < 250L) {
+                    pullTracking = false
+                    pullDistance = 0f
+                    hideRefreshIndicator()
+                    return
+                }
+                val dy = event.y - pullStartY
+                val dx = kotlin.math.abs(event.x - pullStartX)
+                if (dy < -dp(8) || (pullDistance == 0f && dx > dp(20) && dx > dy * 1.2f)) {
+                    pullTracking = false
+                    pullDistance = 0f
+                    hideRefreshIndicator()
+                    return
+                }
+                pullDistance = dy.coerceAtLeast(0f)
                 if (pullRevealOnly && pullDistance > dp(24)) {
                     pageImmersive = false
                     showToolbar()
+                    return
                 }
-                if (pullDistance > dp(6)) {
+                if (!pullRevealOnly && pullDistance > dp(24)) {
                     // The indicator starts under the bar's visible bottom edge.
                     val base = topBarHeight.toFloat() + topControlsOffset
-                    MotionKit.elasticPull(indicator, pullDistance, base, dp(70).toFloat())
+                    MotionKit.elasticPull(indicator, pullDistance - dp(18), base, dp(70).toFloat())
                 }
             }
             MotionEvent.ACTION_UP -> {
@@ -4178,6 +4199,20 @@ class BrowserActivity : Activity() {
         web.goBack()
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                controlsTouchActive = true
+                controlsHandler.removeCallbacks(controlsScrollEnd)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                controlsTouchActive = false
+                if (scrollSequenceActive) scheduleScrollEnd()
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     // ---- Chrome's auto-hiding top bar ----------------------------------------
     //
     // This is a port of Chromium's own top-controls algorithm, the one Chrome for Android
@@ -4196,8 +4231,8 @@ class BrowserActivity : Activity() {
     // kShowHideMaxDurationMs in top_controls_manager.cc.
     private val topControlsMaxDurationMs = 200L
     // The show/hide thresholds Chromium hands to the manager.
-    private val controlsShowThreshold = 0.5f
-    private val controlsHideThreshold = 0.5f
+    private val controlsShowThreshold = 0.3f
+    private val controlsHideThreshold = 0.3f
 
     private val controlsHeight: Float
         get() = topBarHeight.toFloat()
@@ -4223,7 +4258,8 @@ class BrowserActivity : Activity() {
     private fun onPageScroll(delta: Float, atTop: Boolean) {
         if (topBarHeight == 0 || !::topBar.isInitialized) return
         if (fullscreenHolder != null || pageImmersive) return
-        if (toolbarAnimating) return
+        if (android.os.SystemClock.uptimeMillis() < controlsSuppressScrollUntil) return
+        if (toolbarAnimating && !controlsTouchActive) return
         if (!::address.isInitialized) return
         // Screens that own the bar keep it out of the scroll path: the keyboard is up, a
         // panel is open, the find row is showing or the account page replaced the browser.
@@ -4251,11 +4287,13 @@ class BrowserActivity : Activity() {
     // Waiting for the quiet covers both, so the bar always settles.
     private fun scheduleScrollEnd() {
         controlsHandler.removeCallbacks(controlsScrollEnd)
-        controlsHandler.postDelayed(controlsScrollEnd, 130L)
+        if (!controlsTouchActive) {
+            controlsHandler.postDelayed(controlsScrollEnd, 130L)
+        }
     }
 
     private fun endScrollSequence() {
-        if (!scrollSequenceActive) return
+        if (!scrollSequenceActive || controlsTouchActive) return
         scrollSequenceActive = false
         scrollEnd()
     }
@@ -4318,6 +4356,14 @@ class BrowserActivity : Activity() {
 
     // The only place that writes the bar's translation or the page's top inset, so the two
     // can never disagree.
+    private fun applyPageAreaPadding(topPadding: Int) {
+        if (!::pageArea.isInitialized) return
+        if (pageArea.paddingTop != topPadding) {
+            controlsSuppressScrollUntil = android.os.SystemClock.uptimeMillis() + 100L
+            pageArea.setPadding(0, topPadding, 0, 0)
+        }
+    }
+
     private fun applyTopControlsOffset(offset: Float) {
         if (!::topBar.isInitialized || !::pageArea.isInitialized) return
         val height = controlsHeight
@@ -4345,7 +4391,7 @@ class BrowserActivity : Activity() {
         controlsBasePadding = pageArea.paddingTop
         if (!MotionKit.animationsEnabled(this, prefs)) {
             controlsBasePadding = if (show) topBarHeight else 0
-            pageArea.setPadding(0, controlsBasePadding, 0, 0)
+            applyPageAreaPadding(controlsBasePadding)
             topControlsOffset = target
             topBar.translationY = target
             val page = pageArea.getChildAt(0)
@@ -4372,7 +4418,7 @@ class BrowserActivity : Activity() {
                     // Reconcile to the resting representation: padding carries the position,
                     // translations go back to zero, with no per-frame re-layout.
                     controlsBasePadding = if (target == 0f) topBarHeight else 0
-                    pageArea.setPadding(0, controlsBasePadding, 0, 0)
+                    applyPageAreaPadding(controlsBasePadding)
                     topControlsOffset = target
                     topBar.translationY = target
                     val page = pageArea.getChildAt(0)
@@ -4403,7 +4449,7 @@ class BrowserActivity : Activity() {
         if (animate) setupAnimation(shown) else {
             resetTopControlsAnimation()
             controlsBasePadding = if (shown) topBarHeight else 0
-            pageArea.setPadding(0, controlsBasePadding, 0, 0)
+            applyPageAreaPadding(controlsBasePadding)
             topControlsOffset = target
             topBar.translationY = target
             val page = pageArea.getChildAt(0)
@@ -4438,6 +4484,12 @@ class BrowserActivity : Activity() {
 
     private fun applyToolbarDelta(delta: Double) {
         if (delta == 0.0) return
+        lastInnerScrollAt = android.os.SystemClock.uptimeMillis()
+        if (pullTracking) {
+            pullTracking = false
+            pullDistance = 0f
+            hideRefreshIndicator()
+        }
         // The page script measures CSS pixels; the bar moves in device pixels.
         onPageScroll((delta * resources.displayMetrics.density).toFloat(), atTop = false)
     }
@@ -4457,7 +4509,7 @@ class BrowserActivity : Activity() {
         controlsScrollDelta = 0f
         if (topBarHeight <= 0) return
         controlsBasePadding = if (toolbarHidden) 0 else topBarHeight
-        pageArea.setPadding(0, controlsBasePadding, 0, 0)
+        applyPageAreaPadding(controlsBasePadding)
         applyTopControlsOffset(if (toolbarHidden) -controlsHeight else 0f)
         controlsScrollBeginOffset = topControlsOffset
     }
