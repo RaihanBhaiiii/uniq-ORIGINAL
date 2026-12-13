@@ -299,6 +299,7 @@ class BrowserActivity : Activity() {
     private var pullDistance = 0f
 
     private var pendingDownload: Array<String?>? = null
+    private var pendingBlobDownload: Array<String?>? = null
     private var pendingFileChooser: ValueCallback<Array<Uri>>? = null
     private val customDownloadsLock = Any()
     private var downloadLocationView: TextView? = null
@@ -2485,10 +2486,12 @@ class BrowserActivity : Activity() {
     }
 
     private fun saveBlobDownload(base64: String, mime: String?, name: String?) {
-        if (Build.VERSION.SDK_INT < 29 &&
+        if (Build.VERSION.SDK_INT < 29 && downloadTreeUri() == null &&
             checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
         ) {
-            Toast.makeText(this, "Storage permission needed to save downloads", Toast.LENGTH_LONG).show()
+            // Ask for the permission and keep the data until the answer arrives.
+            pendingBlobDownload = arrayOf(base64, mime, name)
+            requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_DOWNLOAD)
             return
         }
         try {
@@ -2525,23 +2528,38 @@ class BrowserActivity : Activity() {
                 }
                 return
             }
+            // Android 9 and older have no MediaStore.Downloads collection, so write the
+            // file to the public Downloads folder directly (the permission is granted).
+            if (Build.VERSION.SDK_INT < 29) {
+                val dir = android.os.Environment.getExternalStoragePublicDirectory(
+                    android.os.Environment.DIRECTORY_DOWNLOADS
+                )
+                if (!dir.exists()) dir.mkdirs()
+                val base = fileName.substringBeforeLast('.', fileName)
+                val ext = fileName.substringAfterLast('.', "")
+                val suffix = if (ext.isEmpty()) "" else ".$ext"
+                var target = java.io.File(dir, fileName)
+                var copy = 1
+                while (target.exists()) {
+                    target = java.io.File(dir, "$base ($copy)$suffix")
+                    copy++
+                }
+                target.outputStream().use { it.write(bytes) }
+                Toast.makeText(this, "Download saved", Toast.LENGTH_SHORT).show()
+                return
+            }
             // Default public Downloads folder via MediaStore.
             val values = android.content.ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                 put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
-                if (Build.VERSION.SDK_INT >= 29) {
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
+                put(MediaStore.Downloads.IS_PENDING, 1)
             }
-            val collection = if (Build.VERSION.SDK_INT >= 29) MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            else MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             val uri = contentResolver.insert(collection, values) ?: error("Could not create")
             contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-            if (Build.VERSION.SDK_INT >= 29) {
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                contentResolver.update(uri, values, null, null)
-            }
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            contentResolver.update(uri, values, null, null)
             Toast.makeText(this, "Download saved", Toast.LENGTH_SHORT).show()
         } catch (_: Throwable) {
             Toast.makeText(this, "Could not save download", Toast.LENGTH_SHORT).show()
@@ -2549,7 +2567,10 @@ class BrowserActivity : Activity() {
     }
 
     private fun fetchBlobForDownload(url: String, mimeType: String?) {
-        val web = tabs.getOrNull(activeTab)?.webView ?: return
+        val tab = tabs.getOrNull(activeTab) ?: return
+        val web = tab.webView ?: return
+        // A blob URL carries no file name, so use the page title instead of "download".
+        val fallbackName = tab.title.trim().ifBlank { "download" }
         val script = """
             (function(){
               try {
@@ -2559,7 +2580,7 @@ class BrowserActivity : Activity() {
                   reader.onloadend = function(){
                     var base64 = (reader.result || '').toString().split(',')[1] || '';
                     if (window.UniqChrome && window.UniqChrome.downloadBlob) {
-                      window.UniqChrome.downloadBlob(base64, b.type || ${org.json.JSONObject.quote(mimeType ?: "")}, 'download');
+                      window.UniqChrome.downloadBlob(base64, b.type || ${org.json.JSONObject.quote(mimeType ?: "")}, ${org.json.JSONObject.quote(fallbackName)});
                     }
                   };
                   reader.readAsDataURL(b);
@@ -2649,11 +2670,14 @@ class BrowserActivity : Activity() {
             val preferred = preferredName?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            val name = when {
-                preferred == null -> guessed
-                preferred.contains('.') -> preferred
-                else -> preferred + "." + guessed.substringAfterLast('.', "bin")
-            }
+            val name = fixDownloadExtension(
+                when {
+                    preferred == null -> guessed
+                    preferred.contains('.') -> preferred
+                    else -> preferred + "." + guessed.substringAfterLast('.', "bin")
+                },
+                url, contentDisposition, mimeType
+            )
             // Saved through MediaStore into the public Downloads folder: the file belongs to
             // the device, not to Uniq, so uninstalling the app no longer removes it.
             DownloadCenter.enqueue(
@@ -2754,11 +2778,16 @@ class BrowserActivity : Activity() {
                 )
                 val preferred = preferredName?.trim()?.takeIf { it.isNotEmpty() }
                     ?.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-                val name = when {
-                    preferred == null -> guessed
-                    preferred.contains('.') -> preferred
-                    else -> "$preferred.${guessed.substringAfterLast('.', "bin")}"
-                }
+                val name = fixDownloadExtension(
+                    when {
+                        preferred == null -> guessed
+                        preferred.contains('.') -> preferred
+                        else -> "$preferred.${guessed.substringAfterLast('.', "bin")}"
+                    },
+                    url,
+                    contentDisposition ?: activeConnection.getHeaderField("Content-Disposition"),
+                    resolvedMime
+                )
                 displayName = name
                 val parent = DocumentsContract.buildDocumentUriUsingTree(
                     treeUri,
@@ -2942,10 +2971,17 @@ class BrowserActivity : Activity() {
             return
         }
         if (requestCode != REQ_DOWNLOAD) return
+        val blob = pendingBlobDownload
+        pendingBlobDownload = null
         val data = pendingDownload
         pendingDownload = null
-        if (data != null && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            enqueueDownload(data[0].orEmpty(), data[1], data[2], data[3], data.getOrNull(4))
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            if (blob != null) {
+                saveBlobDownload(blob[0].orEmpty(), blob[1], blob[2])
+            }
+            if (data != null) {
+                enqueueDownload(data[0].orEmpty(), data[1], data[2], data[3], data.getOrNull(4))
+            }
         } else {
             Toast.makeText(this, "Storage permission is needed to save downloads", Toast.LENGTH_SHORT).show()
         }
@@ -3129,14 +3165,29 @@ class BrowserActivity : Activity() {
                 var href = a.getAttribute('href') || a.href || '';
                 var isBlob = href.indexOf('blob:') === 0 || href.indexOf('data:') === 0;
                 var hasDownload = a.hasAttribute('download');
-                if (!isBlob && !hasDownload) return;
+                if (!isBlob) {
+                  if (!hasDownload) return;
+                  // A plain http(s) link is left to the app's download listener: a
+                  // cross-origin fetch here would fail without CORS headers and the
+                  // tap would do nothing at all.
+                  var sameOrigin = false;
+                  try { sameOrigin = new URL(href, location.href).origin === location.origin; }
+                  catch (err) { sameOrigin = false; }
+                  if (!sameOrigin) return;
+                }
                 e.preventDefault();
                 e.stopPropagation();
                 fetch(href).then(function(r){ return r.blob(); }).then(function(b){
                   var reader = new FileReader();
                   reader.onloadend = function(){
                     var base64 = (reader.result || '').toString().split(',')[1] || '';
-                    var name = a.getAttribute('download') || 'download';
+                    var name = a.getAttribute('download') || '';
+                    if (!name) {
+                      try {
+                        name = decodeURIComponent((new URL(a.href)).pathname.split('/').pop() || '');
+                      } catch (err) { name = ''; }
+                    }
+                    if (!name) name = 'download';
                     if (window.UniqChrome && window.UniqChrome.downloadBlob) {
                       window.UniqChrome.downloadBlob(base64, b.type || '', name);
                     }
@@ -4485,7 +4536,9 @@ class BrowserActivity : Activity() {
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
             web.draw(canvas)
-            val scaled = Bitmap.createScaledBitmap(bmp, 400, 240, true)
+            // Keep the page's shape: a fixed 400x240 stretch makes every card look wrong.
+            val targetH = (400f * h / w).toInt().coerceIn(1, 1200)
+            val scaled = Bitmap.createScaledBitmap(bmp, 400, targetH, true)
             if (scaled !== bmp) bmp.recycle()
             scaled
         } catch (_: Throwable) {
@@ -4764,8 +4817,13 @@ class BrowserActivity : Activity() {
             }
         })
 
-        tabs.forEach { t ->
-            if (t.thumbnail == null && t.webView != null) t.thumbnail = captureWebView(t.webView!!)
+        // Capture before the cards are built: the active tab always gets a fresh
+        // preview, background tabs keep the last one they had while they were visible.
+        tabs.forEachIndexed { index, t ->
+            val web = t.webView ?: return@forEachIndexed
+            if (t.thumbnail == null || index == activeTab) {
+                captureWebView(web)?.let { shot -> t.thumbnail = shot }
+            }
         }
         refreshGroupChips()
         renderList()

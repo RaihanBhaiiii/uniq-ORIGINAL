@@ -11,6 +11,13 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Sync & downloads: background sync every 15 minutes (WorkManager), Wi-Fi-only downloads, download speed display, and automatic filename dedup.
 - Under the hood: SQLite history/bookmark/tab-session stores with migration from SharedPreferences (tab sessions migrate in 1.4.0; history/bookmark migration activates in 1.5 once sync reads the new stores), pure-Kotlin helpers with unit tests, and a documented Room/Compose path for later.
 
+## What's new in 1.6.4
+
+- Blob downloads now save on Android 9 and older: the app asks for the storage permission instead of dropping the file, and the old MediaStore.Downloads call that crashed there is replaced by a direct write to Downloads.
+- Blob downloads use the page title instead of the fixed name "download", and http(s) links with a download attribute that point to another site are left to the app's download listener, so a blocked cross-origin fetch no longer makes the tap do nothing.
+- Download names get their real extension in every path, including saved-folder downloads and pages that offer the file only through a MIME type.
+- The tab grid takes a fresh preview of the active tab each time it opens and keeps the page's shape instead of stretching every card to 400x240.
+
 ## What's new in 1.6.3
 
 - The auto-hiding top bar no longer shakes when it is caught halfway between shown and hidden: scroll events no longer cancel a running settle animation, and tab cards now show a page thumbnail in a two-column grid.
@@ -71,7 +78,7 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 
 The app reads `https://uniq-browser.tipuraihanff.workers.dev/` at startup. The Worker should return JSON with `latestVersion`, `releaseNotes`, and `downloadUrl`. For a release, increase both `versionName` and `versionCode` in `app/build.gradle.kts`, publish the APK, and update the Worker values. The APK URL must be publicly downloadable over HTTPS, point to this app, and use the same signing key as the installed app. Android will still ask the user to confirm APK installation and may ask them to allow Uniq to install apps.
 
-The app version in this source is `1.6.2` (`versionCode` 13). The live Worker still advertises `1.2.1`, and its `downloadUrl` remains a placeholder; the Worker has not been changed. To test a forced upgrade after installing `1.6.0`, publish a Worker version higher than `1.6.1` and set a working APK URL.
+The app version in this source is `1.6.4` (`versionCode` 15). The live Worker still advertises `1.2.1`, and its `downloadUrl` remains a placeholder; the Worker has not been changed. To test a forced upgrade after installing `1.6.0`, publish a Worker version higher than `1.6.1` and set a working APK URL.
 
 ## Build and test
 
