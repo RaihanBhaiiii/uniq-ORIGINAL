@@ -4211,6 +4211,9 @@ class BrowserActivity : Activity() {
                 // at its current offset instead of letting it fight the finger during a tap
                 // or long-press.
                 if (pageTouch) {
+                    // A real touch gesture starts. Any pending document-start scroll reset
+                    // bookkeeping no longer applies, so the user's first scroll is not lost.
+                    ignoreTopReset = false
                     if (toolbarAnimating) resetTopControlsAnimation()
                     if (!scrollSequenceActive) controlsScrollDelta = 0f
                 }
@@ -4221,7 +4224,15 @@ class BrowserActivity : Activity() {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 controlsTouchActive = false
-                if (scrollSequenceActive) scheduleScrollEnd()
+                if (scrollSequenceActive) {
+                    scheduleScrollEnd()
+                } else if (!toolbarAnimating && ::topBar.isInitialized && controlsHeight > 0f &&
+                    topControlsOffset != 0f && topControlsOffset != -controlsHeight
+                ) {
+                    // A tap stopped a settle animation halfway. Finish the slide to the
+                    // nearer endpoint so the bar never rests half-visible.
+                    setupAnimation(topControlsOffset > -controlsHeight * toolbarSettleFraction)
+                }
             }
         }
         return super.dispatchTouchEvent(ev)
@@ -4289,6 +4300,13 @@ class BrowserActivity : Activity() {
         // Follow the finger/fling immediately. Translation keeps the WebView layout stable;
         // the page inset is reconciled only after the bar reaches a resting position.
         setControlsTopOffset(controlsScrollBeginOffset - controlsScrollDelta)
+        if (topControlsOffset >= 0f && controlsScrollDelta < 0f) {
+            // The bar reached its fully shown position. Treat this as a new baseline, the
+            // way Chromium's TopControlsManager does, so a downward scroll from here hides
+            // the bar at once instead of undoing the whole upward gesture first.
+            controlsScrollBeginOffset = 0f
+            controlsScrollDelta = 0f
+        }
         scheduleScrollEnd()
     }
 
@@ -4419,6 +4437,7 @@ class BrowserActivity : Activity() {
                     applyPageAreaPadding(controlsBasePadding)
                     topControlsOffset = target
                     topBar.translationY = target
+                    toolbarHidden = target != 0f
                     val page = pageArea.getChildAt(0)
                     if (page != null) page.translationY = if (target == 0f) height else 0f
                 }
