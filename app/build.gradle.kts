@@ -43,7 +43,10 @@ dependencies {
     implementation("com.airbnb.android:lottie:6.6.7")
     implementation("com.google.zxing:core:3.5.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    // Telegram MTProto via TDLib (prebuilt AAR, minSdk 23, 4 ABIs).
+    implementation("com.github.capullo-tech:lib-tdlib-android:b6fd0e9ba0f0ec1f16253a1df3fab4dd5b7bc9c5")
     // R8: okio references javax.annotation.Nullable; jsr305 provides it.
     implementation("com.google.code.findbugs:jsr305:3.0.2")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

@@ -61,14 +61,11 @@ A fast, private Android browser with built-in ad and tracker blocking. The inter
 - Popups and `target="_blank"` links open in their own tab instead of replacing the page being read, and Play Store pages are handed to the Play Store app when it is installed.
 - Per-site camera, microphone, and location permissions with a remembered Allow/Block choice per site, a Site permissions screen to review or reset them, and a Safety check that reviews Safe Browsing, blocking, stale permissions, saved logins, and the WebView version.
 - A local password store: Uniq offers to save a login when a form is submitted, autofills it on the next visit, and keeps it encrypted with a key held by the Android Keystore.
-- Chrome-style profiles: a top-right avatar opens a profile popover with the GitHub account, live sync status, Passwords & Autofill, Tabs from other devices, Sign out, other profiles, and Add Profile. Each profile has fully separate local data and its own GitHub account.
-- GitHub browser sign-in with OAuth authorization code + PKCE: approve Uniq on GitHub and return to the app automatically, with no device code to copy or paste. A Cloudflare Worker exchanges only the temporary authorization code; ordinary sync stays direct to GitHub.
-- Sign in with a code: a second option on the same screen that uses GitHub's device flow, which needs no client secret and no exchange service at all. Uniq shows a short code, GitHub approves it in any browser, and the app polls for the token (no Worker involved).
-- Sync categories with tombstones: Bookmarks, History (latest 1,000), Open Tabs, Passwords & Autofill, and Settings, merged by id and `updatedAt` so deletions propagate. Pushes are debounced by 3 seconds; pulls happen at startup, on window focus, and every 45 seconds.
-- No sync passphrase: the first sync creates a random AES-256-GCM key, keeps a copy sealed with the Android Keystore, and writes it into the account's private Gist manifest. Signing in with GitHub on any device is the only step; there is nothing to choose, remember or type.
-- Tabs from other devices lists open tabs per synced device, and Send to your devices (long-press the address bar) delivers a tab that opens on the target device.
-- The Devices screen lists this device and every other synced one with its platform, last-seen time and open tabs. Each entry can be removed: that writes a tombstone, pushes it, drops tabs queued for that device, and makes the removed device sign itself out on its next pull. Devices that stop syncing for 30 days drop off the list on their own.
-- Sync health shows only recorded facts: status, last synced, last upload, uploaded and downloaded size, device count, passwords state, and the Gist link.
+- Chrome-style profiles: a top-right avatar opens the Cloud Sync screen, with Telegram connection, encryption, backup and restore controls, plus other profiles and Add Profile. Each profile has fully separate local data and its own Telegram Cloud Sync connection.
+- Telegram Cloud Sync: history syncs through a private Telegram channel named `AppSyncVault` (Saved Messages is the fallback) using real MTProto (TDLib). Sign in with your phone number, login code and two-step password; the encrypted TDLib session restores automatically on the next launch.
+- Zero-knowledge encryption: history is compressed with GZIP, then encrypted locally with AES-256-GCM. A random 256-bit vault key is wrapped with PBKDF2-HMAC-SHA256 (210,000 iterations, unique salt) from your master password. Only ciphertext, the wrapped key envelope and an encrypted manifest are uploaded. The vault key and TDLib database key are sealed with the Android Keystore.
+- History backup and restore: URL, title, original visit time and visit count sync in encrypted batches with a pinned encrypted manifest, a persistent upload queue, exponential backoff and `FLOOD_WAIT` handling. Restore downloads, decrypts and merges history without overwriting existing rows, skips duplicates, and reports corrupt or missing batches instead of deleting local data. If the pinned manifest is unusable, the app scans the vault or rebuilds the index from batches.
+- Automatic and manual sync: the Cloud Sync screen has Sync Now with progress, last backup and restore times, batch and item counts, pending uploads, and an automatic backup switch. WorkManager schedules background backup about every 15 minutes when automatic backup is on.
 - Uniq launcher icon: gradient tile with a white U, adaptive on Android 8+ and legacy PNGs on older devices.
 - Required app updates: each launch checks the Cloudflare Worker manifest using Semantic Versioning; an available newer version blocks the browser until its APK is downloaded and opened in Android's installer. Offline checks are ignored.
 - Open tabs and the active tab are saved on pause and restored on the next launch, so a restart does not lose your pages.
@@ -120,29 +117,29 @@ gradle :app:assembleDebug
 
 The APK is produced at `app/build/outputs/apk/debug/app-debug.apk`.
 
-## GitHub sync setup
+## Telegram Cloud Sync setup
 
-The device-flow option requires **Enable Device Flow** to be ticked on the same GitHub OAuth app; without it GitHub answers the code request with 404. Sync uses the public OAuth client id (`Ov23li6Z4OndP3Z85mEW`), the `gist` scope, and a private Gist named `browser-sync-v1.json`. Sign-in opens GitHub in the browser using authorization code + PKCE and returns through `com.uniqbrowser://oauth/callback`; users do not enter a device code.
+Cloud Sync uses TDLib (Telegram Database Library) through the prebuilt JitPack artifact `com.github.capullo-tech:lib-tdlib-android` (`b6fd0e9ba0f0ec1f16253a1df3fab4dd5b7bc9c5`, TDLib 1.8.x, minSdk 23, 4 ABIs). The app's Telegram API ID and API hash are in `app/src/main/java/com/uniqbrowser/telegram/TelegramConfig.kt`; they are not user credentials and cannot open an account without that account's phone confirmation, login code and two-step password.
 
-Before using OAuth sign-in, deploy the Worker under [`cloudflare/uniq-github-oauth`](cloudflare/uniq-github-oauth/README.md), add the OAuth app's client secret in Cloudflare as the Worker secret `GITHUB_CLIENT_SECRET`, and set the GitHub OAuth app's **Authorization callback URL** to exactly `com.uniqbrowser://oauth/callback`. Never add the secret to this repository or the APK.
+How to use it:
 
-The Worker at `https://uniq-github-oauth.tipuraihanff.workers.dev/exchange` is used only to exchange the short-lived authorization code for an access token. Sync data and all Gist operations (bookmarks, history, settings, tabs, and encrypted password-vault data) continue to go directly from the app to GitHub's API. Requests run in the app process, not from page JavaScript. The Gist is private to the user's GitHub account.
+1. Open Settings, then Cloud Sync (or tap the profile avatar).
+2. Tap Connect Telegram and enter your phone number. Enter the login code Telegram sends, then your two-step password if you have one.
+3. Choose a master password of at least 8 characters. This password never leaves the device. If you lose it, existing backups cannot be decrypted.
+4. Tap Sync Now, or leave Automatic backup on. The app creates the private channel `AppSyncVault` on first use, or reuses the existing one. If channel creation is not allowed, it uses Saved Messages.
+5. On a new device, connect the same Telegram account, open Cloud Sync and tap Restore from Telegram. Enter the master password. The app adds missing history and never overwrites local rows.
 
-Data written to the Gist:
+What is stored in Telegram:
 
-- `meta` with `schemaVersion` and `lastSyncedAt`
-- `bookmarks` with `id`, `parentId`, `title`, `url`, `isFolder`, `updatedAt`, `deleted`
-- `history` with `id`, `url`, `title`, `visitedAt`, `visitCount` (capped at 1,000)
-- `devices` keyed by device id with `deviceName`, `platform`, `lastActiveAt`, `openTabs`
-- `sharedTabs` for Send to your devices
-- `settings` with theme, homepage, search engine, ad blocking, custom flags
-- `encryptedVault` (legacy), Base64 of salt + IV + AES-GCM ciphertext of `{ passwords, autofill }`
+- `UNIQ_KEY_V1:{json}` text message: public wrapped key envelope (salt, nonce, PBKDF2 iterations, AES-GCM-wrapped vault key). Not the password or the raw key.
+- `uniq-history-<batchId>.uqenc` documents (`UNIQ_BATCH_V1:<batchId>` caption): GZIP-compressed, AES-256-GCM encrypted history batches. Each batch has a unique nonce and a SHA-256 checksum in the manifest.
+- `uniq-manifest-<revision>.uqenc` documents (`UNIQ_MANIFEST_V1:<revision>` caption, pinned when allowed): encrypted backup index with batch ids, Telegram message ids, timestamps, record counts, sizes, hashes and format version.
 
-Version 2 sync writes one file per collection (`bookmarks.enc`, `history.enc`, `tabs.enc`, `settings.enc`, `passwords.enc`) plus `uniq-sync-manifest.json`, which holds the device registry, the per-collection timestamps and the account's sync key. Every collection file is AES-256-GCM ciphertext. The key is generated on the first sync and stored in that manifest as well as sealed with the Android Keystore on each device, so GitHub sign-in is the only credential. Anyone who can read the private Gist (which needs the account's token) can read the key, so the Gist must stay secret and account-scoped.
+The old GitHub Gist sync, its OAuth client, its Cloudflare Worker, its device and send-tab panels, and its settings are removed. GitHub is still used for app update checks and filter list updates.
 
 ## What is still missing
 
-Chrome's compromised-password checking needs Google's breach service, so Uniq does not claim it. There is no background sync service: pulls happen while the browser is open (startup, focus, and every 45 seconds).
+Chrome's compromised-password checking needs Google's breach service, so Uniq does not claim it. Cloud Sync restores history only; bookmarks, passwords, tabs and settings stay on the device.
 
 ## Important limits
 
