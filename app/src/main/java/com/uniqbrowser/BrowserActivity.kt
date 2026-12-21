@@ -262,9 +262,8 @@ class BrowserActivity : Activity() {
     // Top controls, exactly as Chromium keeps them: the offset is 0 while the bar is fully
     // shown and -topBarHeight once it is gone.
     private var topControlsOffset = 0f
-    // Padding of pageArea that stays fixed during a drag or a settle animation, so the
-    // WebView is not re-laid-out on every frame (that was the shaking). It is changed only
-    // when the bar reaches a resting state.
+    // Resting inset bookkeeping. The page itself stays full-height; only its translation
+    // changes while the bar moves, which prevents a blank tail below the WebView.
     private var controlsBasePadding = 0
     private var controlsScrollBeginOffset = 0f
     private var controlsScrollDelta = 0f
@@ -4295,7 +4294,7 @@ class BrowserActivity : Activity() {
         controlsScrollDelta = 0f
         controlsScrollBeginOffset = topControlsOffset
         // Keep layout stable while the user is actively scrolling.
-        controlsBasePadding = pageArea.paddingTop
+        controlsBasePadding = if (toolbarHidden) 0 else topBarHeight
     }
 
     // Settle the bar from Uniq's own direction-and-distance rule. A short accidental
@@ -4325,13 +4324,16 @@ class BrowserActivity : Activity() {
         applyTopControlsOffset(clamped)
     }
 
-    // The only place that writes the bar's translation or the page's top inset, so the two
-    // can never disagree.
+    // The only place that writes the bar's translation or the page's visible top edge, so
+    // the two can never disagree.
     private fun applyPageAreaPadding(topPadding: Int) {
         if (!::pageArea.isInitialized) return
-        if (pageArea.paddingTop != topPadding) {
+        // Do not use a top padding inset here. A match-parent WebView measured inside a
+        // padded FrameLayout becomes shorter by that inset; translating that shorter view
+        // upward exposes a blank strip at the bottom while the toolbar hides.
+        if (pageArea.paddingTop != 0 || pageArea.paddingBottom != 0) {
             controlsSuppressScrollUntil = android.os.SystemClock.uptimeMillis() + 100L
-            pageArea.setPadding(0, topPadding, 0, 0)
+            pageArea.setPadding(0, 0, 0, 0)
         }
     }
 
@@ -4343,10 +4345,9 @@ class BrowserActivity : Activity() {
         if (standaloneMode || fullscreenHolder != null) return
         topBar.translationY = offset
         val page = pageArea.getChildAt(0)
-        // Keep the page's top edge glued to the bar's visible bottom edge, but move it
-        // by translation instead of re-laying-out the WebView on every frame: the padding
-        // (controlsBasePadding) stays fixed for the whole gesture or animation.
-        if (page != null) page.translationY = height + offset - controlsBasePadding
+        // Keep the page's top edge glued to the bar's visible bottom edge. The page fills
+        // the whole container, so it still covers the bottom edge when translated upward.
+        if (page != null) page.translationY = height + offset
         toolbarHidden = offset <= -height + 0.5f
     }
 
@@ -4360,15 +4361,15 @@ class BrowserActivity : Activity() {
         // Keep that settle running instead of restarting its easing on every callback.
         if (toolbarAnimating && controlsAnimationTarget == target) return
         resetTopControlsAnimation()
-        // Freeze the padding for the whole slide; it is reconciled once at the end.
-        controlsBasePadding = pageArea.paddingTop
+        // Keep the resting inset state stable for the whole slide.
+        controlsBasePadding = if (toolbarHidden) 0 else topBarHeight
         if (!MotionKit.animationsEnabled(this, prefs)) {
             controlsBasePadding = if (show) topBarHeight else 0
             applyPageAreaPadding(controlsBasePadding)
             topControlsOffset = target
             topBar.translationY = target
             val page = pageArea.getChildAt(0)
-            if (page != null) page.translationY = 0f
+            if (page != null) page.translationY = if (show) height else 0f
             toolbarHidden = !show
             return
         }
@@ -4389,14 +4390,13 @@ class BrowserActivity : Activity() {
                     controlsAnimation = null
                     controlsAnimationTarget = null
                     toolbarAnimating = false
-                    // Reconcile to the resting representation: padding carries the position,
-                    // translations go back to zero, with no per-frame re-layout.
+                    // Reconcile to the resting representation without shrinking the page.
                     controlsBasePadding = if (target == 0f) topBarHeight else 0
                     applyPageAreaPadding(controlsBasePadding)
                     topControlsOffset = target
                     topBar.translationY = target
                     val page = pageArea.getChildAt(0)
-                    if (page != null) page.translationY = 0f
+                    if (page != null) page.translationY = if (target == 0f) height else 0f
                 }
             })
         }
@@ -4427,7 +4427,7 @@ class BrowserActivity : Activity() {
             topControlsOffset = target
             topBar.translationY = target
             val page = pageArea.getChildAt(0)
-            if (page != null) page.translationY = 0f
+            if (page != null) page.translationY = if (shown) height else 0f
             toolbarHidden = !shown
         }
     }
@@ -7840,8 +7840,8 @@ class BrowserActivity : Activity() {
             topControlsOffset = 0f
             controlsBasePadding = topBarHeight
             controlsPermittedState = 0
-            if (topBarHeight > 0) pageArea.setPadding(0, topBarHeight, 0, 0)
-            pageArea.getChildAt(0)?.translationY = 0f
+            applyPageAreaPadding(topBarHeight)
+            pageArea.getChildAt(0)?.translationY = topBarHeight.toFloat()
         }
         applySystemBars()
     }
