@@ -17,7 +17,7 @@ import org.json.JSONArray
  * and one pair of load/save functions in 1.3.0.
  *
  * Preserved from the legacy format, per entry: id, title, url, time,
- * updatedAt, and the deleted tombstone flag kept from the legacy sync schema
+ * updatedAt, and the deleted tombstone flag used by GitHub sync
  * (sync/BrowserSyncManager.kt merges by id + updatedAt, so those fields
  * must survive the move — they do, unchanged). List order is preserved via
  * [SavedPageEntry.position], the entry's index in the legacy JSON array

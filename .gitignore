@@ -6,15 +6,3 @@ local.properties
 *.iml
 .idea/
 .DS_Store
-
-# Secrets, signing material and local Telegram data must never be committed.
-*.jks
-*.keystore
-keystore.properties
-.env
-.env.*
-*.pem
-*.key
-*.session
-tdlib/
-uniq_tdlib*/

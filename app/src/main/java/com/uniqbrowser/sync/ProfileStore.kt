@@ -6,13 +6,17 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 // Each profile owns a separate SharedPreferences file, so bookmarks, history, tabs,
-// passwords and the Telegram Cloud Sync session of one profile never reach another.
+// passwords and the GitHub account of one profile never reach another.
 data class BrowserProfile(
     val id: String,
-    val label: String
+    val label: String,
+    val login: String,
+    val name: String,
+    val avatarUrl: String,
+    val signedIn: Boolean
 ) {
     val displayName: String
-        get() = label.ifBlank { "Local" }
+        get() = name.ifBlank { label.ifBlank { if (signedIn) login else "Guest" } }
 }
 
 object ProfileStore {
@@ -31,6 +35,10 @@ object ProfileStore {
                 JSONObject()
                     .put("id", DEFAULT_ID)
                     .put("label", "Guest")
+                    .put("login", "")
+                    .put("name", "")
+                    .put("avatar", "")
+                    .put("signedIn", false)
             )
             prefs.edit()
                 .putString(KEY_LIST, list.toString())
@@ -56,7 +64,11 @@ object ProfileStore {
                 result.add(
                     BrowserProfile(
                         id = id,
-                        label = item.optString("label")
+                        label = item.optString("label"),
+                        login = item.optString("login"),
+                        name = item.optString("name"),
+                        avatarUrl = item.optString("avatar"),
+                        signedIn = item.optBoolean("signedIn")
                     )
                 )
             }
@@ -88,7 +100,11 @@ object ProfileStore {
             (10..99).random().toString()
         val profile = BrowserProfile(
             id = id,
-            label = label
+            label = label,
+            login = "",
+            name = "",
+            avatarUrl = "",
+            signedIn = false
         )
         val list = profiles(context).toMutableList()
         list.add(profile)
@@ -112,6 +128,10 @@ object ProfileStore {
                 JSONObject()
                     .put("id", profile.id)
                     .put("label", profile.label)
+                    .put("login", profile.login)
+                    .put("name", profile.name)
+                    .put("avatar", profile.avatarUrl)
+                    .put("signedIn", profile.signedIn)
             )
         }
         global(context).edit().putString(KEY_LIST, array.toString()).apply()
