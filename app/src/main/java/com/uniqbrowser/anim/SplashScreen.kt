@@ -10,7 +10,6 @@ import android.os.Looper
 import android.widget.FrameLayout
 import android.widget.ImageView
 import com.uniqbrowser.BrowserActivity
-import com.uniqbrowser.R
 import com.uniqbrowser.sync.ProfileStore
 
 /** Brief branded launch screen that always hands off to the browser promptly. */
@@ -44,7 +43,7 @@ class SplashScreen : Activity() {
         val mark = ImageView(this).apply {
             setImageResource(R.mipmap.ic_launcher)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = getString(R.string.app_name)
+            contentDescription = "Uniq"
         }
         root.addView(mark, FrameLayout.LayoutParams(dp(176), dp(176), android.view.Gravity.CENTER))
         setContentView(root)
