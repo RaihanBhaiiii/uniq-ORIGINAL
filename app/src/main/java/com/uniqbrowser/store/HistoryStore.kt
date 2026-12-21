@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.uniqbrowser.sync.ProfileStore
+import com.uniqbrowser.telegram.core.HistoryMerge
+import com.uniqbrowser.telegram.core.HistoryRecord
 import org.json.JSONArray
 
 /**
@@ -192,6 +194,67 @@ class HistoryStore(context: Context) {
         } finally {
             db.endTransaction()
         }
+    }
+
+    /**
+     * Merges restored Telegram backups into local history without overwriting
+     * existing rows. Existing URLs are skipped, invalid rows are rejected, and
+     * the table keeps at most [MAX_ROWS] newest rows by original visit time.
+     * Restored rows keep their real visit timestamp and visit count.
+     */
+    fun importMissing(entries: List<HistoryEntry>): HistoryMerge.Result {
+        ensureMigrated()
+        val existing = HashSet<String>()
+        helper.readableDatabase.rawQuery("SELECT url FROM $TABLE", null).use { cursor ->
+            while (cursor.moveToNext()) existing.add(cursor.getString(0))
+        }
+        var added = 0
+        var skippedExisting = 0
+        var skippedInvalid = 0
+        val accepted = HashSet<String>()
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            for (entry in entries) {
+                val valid = (entry.url.startsWith("http://") || entry.url.startsWith("https://")) &&
+                    entry.time > 0L
+                if (!valid) {
+                    skippedInvalid++
+                    continue
+                }
+                if (entry.url in existing || entry.url in accepted) {
+                    skippedExisting++
+                    continue
+                }
+                db.execSQL(
+                    "INSERT OR IGNORE INTO $TABLE (url, title, time, visit_count) VALUES (?, ?, ?, ?)",
+                    arrayOf<Any>(
+                        entry.url,
+                        entry.title.ifBlank { entry.url },
+                        entry.time,
+                        entry.visitCount.coerceAtLeast(1)
+                    )
+                )
+                accepted.add(entry.url)
+                added++
+            }
+            if (added > 0) {
+                db.execSQL(
+                    "DELETE FROM $TABLE WHERE url NOT IN " +
+                        "(SELECT url FROM $TABLE ORDER BY time DESC LIMIT $MAX_ROWS)"
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        val merged = load().map { HistoryRecord(it.url, it.title, it.time, it.visitCount) }
+        return HistoryMerge.Result(
+            merged = merged,
+            added = added,
+            skippedExisting = skippedExisting,
+            skippedInvalid = skippedInvalid
+        )
     }
 
     /**
