@@ -5,3 +5,7 @@
 # R8: okio references javax.annotation.Nullable; jsr305 provides it.
 # Silence any remaining warnings for that annotation package.
 -dontwarn javax.annotation.**
+# TDLib MTProto JNI bridge and generated API classes
+-keep class org.drinkless.tdlib.** { *; }
+-keepclassmembers class org.drinkless.tdlib.** { *; }
+-dontwarn org.drinkless.tdlib.**
