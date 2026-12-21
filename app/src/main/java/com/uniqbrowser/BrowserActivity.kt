@@ -4214,26 +4214,14 @@ class BrowserActivity : Activity() {
         return super.dispatchTouchEvent(ev)
     }
 
-    // ---- Chrome's auto-hiding top bar ----------------------------------------
-    //
-    // This is a port of Chromium's own top-controls algorithm, the one Chrome for Android
-    // uses to hide and show its toolbar: cc/input/top_controls_manager.cc (Copyright 2013
-    // The Chromium Authors, BSD-style licence). The scroll distance of one gesture is
-    // accumulated, the bar follows it one pixel per pixel inside [0, height], and when the
-    // gesture ends the bar settles by threshold and by scroll direction, eased over
-    // Chromium's kShowHideMaxDurationMs (200 ms) with its ease curve.
-    //
-    // One part has to differ. Chromium consumes the scroll while the bar moves, so the page
-    // stays still. A WebView cannot give a scroll delta back, so the page does scroll, and
-    // this app keeps the page's top inset equal to the bar's visible height instead
-    // (Chromium's ContentTopOffset). The page's top edge then stays glued to the bar's
-    // bottom edge, its bottom edge stays on the screen, and nothing moves twice.
-
-    // kShowHideMaxDurationMs in top_controls_manager.cc.
-    private val topControlsMaxDurationMs = 200L
-    // The show/hide thresholds Chromium hands to the manager.
-    private val controlsShowThreshold = 0.3f
-    private val controlsHideThreshold = 0.3f
+    // ---- Uniq scroll-aware toolbar -------------------------------------------
+    // The app owns the hide/reveal policy. It measures scroll direction and distance,
+    // then settles the bar after scrolling pauses; page gestures remain untouched.
+    private val toolbarSettleDurationMs = 180L
+    private val toolbarHideDistancePx: Float
+        get() = dp(56).toFloat()
+    private val toolbarShowDistancePx: Float
+        get() = dp(24).toFloat()
 
     private val controlsHeight: Float
         get() = topBarHeight.toFloat()
@@ -4253,9 +4241,8 @@ class BrowserActivity : Activity() {
         }
     }
 
-    // Every scroll path ends here, from the WebView's own scrolling and from the nested
-    // scrollers reported by CHROME_SCRIPT. [delta] is Chromium's pending_delta in device
-    // pixels: positive when the content moved up, negative when it moved down.
+    // Every scroll path ends here. Positive deltas move deeper into the page; negative
+    // deltas move back toward its beginning.
     private fun onPageScroll(delta: Float, atTop: Boolean) {
         if (topBarHeight == 0 || !::topBar.isInitialized) return
         if (fullscreenHolder != null || pageImmersive) return
@@ -4274,7 +4261,7 @@ class BrowserActivity : Activity() {
         // Away from the top the bar is free again, so scrolling can hide it.
         controlsPermittedState = 0
         beginScrollSequence()
-        scrollBy(delta)
+        controlsScrollDelta += delta
         scheduleScrollEnd()
     }
 
@@ -4299,54 +4286,30 @@ class BrowserActivity : Activity() {
         scrollEnd()
     }
 
-    // ScrollBegin() in top_controls_manager.cc.
     private fun scrollBegin() {
         resetTopControlsAnimation()
         controlsScrollDelta = 0f
         controlsScrollBeginOffset = topControlsOffset
-        // Freeze the page padding for this gesture so the WebView is not re-laid-out.
+        // Keep layout stable while the user is actively scrolling.
         controlsBasePadding = pageArea.paddingTop
     }
 
-    // ScrollBy() in top_controls_manager.cc.
-    private fun scrollBy(pendingDelta: Float) {
-        if (controlsHeight <= 0f) return
-        // A permitted state blocks the scroll that would go against it.
-        if (controlsPermittedState == 1 && pendingDelta > 0f) return
-        if (controlsPermittedState == 2 && pendingDelta < 0f) return
-        controlsScrollDelta += pendingDelta
-        setControlsTopOffset(controlsScrollBeginOffset - controlsScrollDelta)
-        // If the bar is fully visible, the current position becomes the new baseline even
-        // if the gesture did not end.
-        if (topControlsOffset == 0f) {
-            controlsScrollDelta = 0f
-            controlsScrollBeginOffset = 0f
-        }
-        resetTopControlsAnimation()
-    }
-
-    // ScrollEnd() -> StartAnimationIfNecessary() in top_controls_manager.cc.
+    // Settle the bar from Uniq's own direction-and-distance rule. A short accidental
+    // scroll does not toggle chrome; scrolling up reveals it sooner than scrolling down hides it.
     private fun scrollEnd() = startAnimationIfNecessary()
 
     private fun startAnimationIfNecessary() {
-        val height = controlsHeight
-        if (height <= 0f) return
-        if (topControlsOffset == 0f || topControlsOffset == -height) return
-        // top_controls_show_height_ / top_controls_hide_height_ in the same file.
-        val showHeight = height * controlsHideThreshold
-        val hideHeight = height * (1f - controlsShowThreshold)
+        if (controlsHeight <= 0f) return
+        val distance = controlsScrollDelta
         val show = when {
-            // Showing so much that the hide threshold will not trigger: show.
-            topControlsOffset >= -showHeight -> true
-            // Showing so little that the show threshold will not trigger: hide.
-            topControlsOffset <= -hideHeight -> false
-            // Either is possible, so the direction of the whole gesture decides.
-            else -> controlsScrollDelta <= 0f
+            distance <= -toolbarShowDistancePx -> true
+            distance >= toolbarHideDistancePx -> false
+            else -> return
         }
-        setupAnimation(show)
+        if (show != !toolbarHidden) setupAnimation(show)
     }
 
-    // SetControlsTopOffset() in top_controls_manager.cc: clamp first, then apply.
+    // Clamp the toolbar's animated offset to its own travel range.
     private fun setControlsTopOffset(offset: Float) {
         val height = controlsHeight
         if (height <= 0f) return
@@ -4380,8 +4343,7 @@ class BrowserActivity : Activity() {
         toolbarHidden = offset <= -height + 0.5f
     }
 
-    // SetupAnimation() in top_controls_manager.cc: one eased slide of a fixed maximum
-    // duration, from wherever the bar is to the end of its travel.
+    // Animate to a resting position; scroll callbacks cannot restart an in-flight settle.
     private fun setupAnimation(show: Boolean) {
         val height = controlsHeight
         if (height <= 0f) return
@@ -4408,9 +4370,8 @@ class BrowserActivity : Activity() {
         val from = topControlsOffset
         toolbarAnimating = true
         val animator = ValueAnimator.ofFloat(from, target).apply {
-            duration = topControlsMaxDurationMs
-            // EaseTimingFunction in Chromium is cubic-bezier(0.25, 0.1, 0.25, 1).
-            interpolator = android.view.animation.PathInterpolator(0.25f, 0.1f, 0.25f, 1f)
+            duration = toolbarSettleDurationMs
+            interpolator = DecelerateInterpolator(1.5f)
             addUpdateListener { animation ->
                 if (id != controlsAnimationId) return@addUpdateListener
                 setControlsTopOffset(animation.animatedValue as Float)
@@ -4436,7 +4397,7 @@ class BrowserActivity : Activity() {
         animator.start()
     }
 
-    // ResetAnimations() in top_controls_manager.cc.
+    // Invalidate and stop any stale settle animation.
     private fun resetTopControlsAnimation() {
         controlsAnimationId++
         controlsAnimation?.cancel()
@@ -4445,8 +4406,7 @@ class BrowserActivity : Activity() {
         toolbarAnimating = false
     }
 
-    // UpdateTopControlsState() in top_controls_manager.cc: the permitted state plus the
-    // wanted position, for example a new page (free, shown) or a page top (shown only).
+    // Set the toolbar policy and desired state for navigation and explicit UI actions.
     private fun updateTopControlsState(permitted: Int, shown: Boolean, animate: Boolean) {
         controlsPermittedState = permitted
         val height = controlsHeight
