@@ -135,32 +135,10 @@ jobs:
           done < <(find app/src/main/jniLibs/arm64-v8a -name '*.so')
           exit $failed
 
-      # Keep tests and APK assembly in one Gradle command; retry only transient Maven
-      # Central rate limits. Other failures still stop the build before the release APK.
+      # One Gradle invocation: single startup/configuration. Tests still run first and
+      # a failing test still stops the build before the release APK.
       - name: Unit tests and release APK
-        run: |
-          set -uo pipefail
-          log_file="$RUNNER_TEMP/gradle-build.log"
-          for attempt in 1 2 3; do
-            echo "Gradle build attempt $attempt of 3"
-            set +e
-            gradle :app:testDebugUnitTest :app:assembleRelease --build-cache 2>&1 | tee "$log_file"
-            gradle_status=${PIPESTATUS[0]}
-            set -e
-            if [ "$gradle_status" -eq 0 ]; then
-              exit 0
-            fi
-            if ! grep -Eiq 'HTTP 429|status code 429|Too Many Requests' "$log_file"; then
-              exit "$gradle_status"
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "::error::Maven Central continued returning HTTP 429 after 3 attempts."
-              exit "$gradle_status"
-            fi
-            delay=$((15 * attempt))
-            echo "::warning::Maven Central rate-limited a dependency request; retrying in ${delay}s."
-            sleep "$delay"
-          done
+        run: gradle :app:testDebugUnitTest :app:assembleRelease --build-cache
 
       # A persistent key means a new APK can update an existing install. The keystore is
       # stored base64-encoded in repository secrets; when the secrets are absent the build
