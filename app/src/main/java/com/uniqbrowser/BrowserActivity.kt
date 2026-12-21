@@ -24,7 +24,6 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.net.Uri
@@ -124,8 +123,6 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.concurrent.thread
 
@@ -156,22 +153,20 @@ class BrowserActivity : Activity() {
     private val bg: Int get() = DynamicColor.themeColors(prefs, darkMode).bg
     private val surface: Int get() = DynamicColor.themeColors(prefs, darkMode).surface
     private val raised: Int get() = DynamicColor.themeColors(prefs, darkMode).raised
-    private val fg: Int get() = if (darkMode) Color.rgb(232, 236, 244) else Color.rgb(17, 24, 39)
-    private val muted: Int get() = if (darkMode) Color.rgb(154, 164, 181) else Color.rgb(102, 112, 133)
+    private val fg: Int get() = if (darkMode) Color.rgb(232, 234, 237) else Color.rgb(32, 33, 36)
+    private val muted: Int get() = if (darkMode) Color.rgb(154, 160, 166) else Color.rgb(95, 99, 104)
     private val accent: Int get() = DynamicColor.accent(this, prefs, darkMode)
-    // Text that sits on an accent-filled control.
-    private val onAccent: Int get() = Color.WHITE
-    private val omnibox: Int get() = if (darkMode) Color.rgb(26, 33, 48) else Color.rgb(237, 241, 248)
-    private val divider: Int get() = if (darkMode) Color.rgb(35, 43, 58) else Color.rgb(227, 232, 240)
-    private val scrim: Int get() = Color.argb(if (darkMode) 184 else 112, 4, 7, 14)
-    private val incognitoPill: Int get() = if (darkMode) Color.rgb(34, 28, 52) else Color.rgb(48, 40, 74)
-    private val incognitoHint: Int = Color.rgb(200, 192, 226)
+    private val omnibox: Int get() = if (darkMode) Color.rgb(62, 65, 71) else Color.rgb(233, 236, 246)
+    private val divider: Int get() = if (darkMode) Color.rgb(60, 64, 67) else Color.rgb(232, 234, 237)
+    private val scrim: Int get() = Color.argb(if (darkMode) 170 else 120, 0, 0, 0)
+    private val incognitoPill: Int get() = if (darkMode) Color.rgb(24, 25, 27) else Color.rgb(48, 52, 58)
+    private val incognitoHint: Int = Color.rgb(189, 193, 198)
 
-    // New-tab page: layered canvas, frosted cards and tinted tiles.
-    private val ntpBg: Int get() = if (darkMode) Color.rgb(10, 18, 32) else Color.rgb(238, 244, 255)
-    private val ntpPill: Int get() = if (darkMode) Color.rgb(24, 33, 52) else Color.WHITE
-    private val ntpCard: Int get() = if (darkMode) Color.rgb(20, 26, 36) else Color.WHITE
-    private val ntpTile: Int get() = if (darkMode) Color.rgb(33, 42, 58) else Color.rgb(237, 241, 248)
+    // Chrome's new-tab page: a pale blue canvas, tinted pills and white cards.
+    private val ntpBg: Int get() = if (darkMode) Color.rgb(20, 21, 24) else Color.rgb(238, 242, 250)
+    private val ntpPill: Int get() = if (darkMode) Color.rgb(54, 58, 66) else Color.rgb(211, 227, 253)
+    private val ntpCard: Int get() = if (darkMode) Color.rgb(32, 33, 36) else Color.WHITE
+    private val ntpTile: Int get() = if (darkMode) Color.rgb(60, 64, 67) else Color.rgb(241, 243, 244)
 
     private data class SearchEngine(val name: String, val query: String)
 
@@ -284,12 +279,6 @@ class BrowserActivity : Activity() {
     private val controlsScrollEnd = Runnable { endScrollSequence() }
     private var ignoreTopReset = false
     private var controlsTouchActive = false
-    // True while a finger is on the toolbar itself: the bar must stay put.
-    private var controlsTouchHold = false
-    // Accumulates tiny scroll deltas so micro-jitter cannot trigger hide/show.
-    private var pendingScrollAccum = 0f
-    private var pendingScrollDir = 0
-    private val scrollMicroThreshold by lazy { dp(6).toFloat() }
     private var controlsSuppressScrollUntil = 0L
     private var lastInnerScrollAt = 0L
     private var activeOverlay: View? = null
@@ -374,14 +363,6 @@ class BrowserActivity : Activity() {
     private var searchScrim: View? = null
     private var toolbarControlsAnimator: ValueAnimator? = null
     private var suggestList: LinearLayout? = null
-    private lateinit var bottomBar: LinearLayout
-    private var bottomTabsButton: TextView? = null
-    private var bottomBackButton: FrameLayout? = null
-    private var bottomForwardButton: FrameLayout? = null
-    private var pageBottomPadding = 0
-    private var homeClockView: TextView? = null
-    private var homeClockRunnable: Runnable? = null
-    private val homeClockHandler = Handler(Looper.getMainLooper())
     private val suggestRows = mutableListOf<LinearLayout>()
     private var trendHeader: TextView? = null
     private var trendList: LinearLayout? = null
@@ -769,15 +750,14 @@ class BrowserActivity : Activity() {
 
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = toolbarBackground(false)
-            elevation = dp(3).toFloat()
-            clipToPadding = false
+            setBackgroundColor(bg)
+            elevation = 0f
         }
 
         val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(7), dp(6), dp(7))
+            setPadding(dp(2), dp(6), dp(2), dp(6))
         }
         toolbarRow = toolbar
         val home = iconButton(R.drawable.ic_home, "Home") { showHome() }
@@ -798,10 +778,7 @@ class BrowserActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO
             setPadding(dp(18), 0, dp(14), 0)
-            background = omniboxBackground(omnibox, accent, 23)
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0)
-            compoundDrawablePadding = dp(8)
-            compoundDrawables?.getOrNull(0)?.setTint(accent)
+            background = rounded(omnibox, dp(22))
                                 setSelectAllOnFocus(true)
                     setOnLongClickListener {
                         Haptics.longPress(address, prefs)
@@ -817,29 +794,25 @@ class BrowserActivity : Activity() {
                 } else false
             }
         }
-        toolbar.addView(address, LinearLayout.LayoutParams(0, dp(46), 1f).apply {
+        toolbar.addView(address, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
             leftMargin = dp(4)
             rightMargin = dp(4)
         })
 
-        val newTab = iconButton(R.drawable.ic_add, "New tab", iconTint = accent, bgColor = DynamicColor.tint(accent, 0.14f)) { addTab() }
+        val newTab = iconButton(R.drawable.ic_add, "New tab") { addTab() }
         newTabButton = newTab
         toolbar.addView(newTab, LinearLayout.LayoutParams(dp(44), dp(44)))
 
         tabsButton = TextView(this).apply {
             text = "1"
             textSize = 13f
-            setTextColor(accent)
+            setTextColor(fg)
             gravity = Gravity.CENTER
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             background = tabCountBox()
             isClickable = true
             isFocusable = true
-            attachPressFeedback(this)
-            setOnClickListener {
-                Haptics.toggle(this@BrowserActivity, prefs)
-                showTabSwitcher()
-            }
+            setOnClickListener { showTabSwitcher() }
         }
         toolbar.addView(tabsButton, LinearLayout.LayoutParams(dp(36), dp(29)).apply { rightMargin = dp(2) })
 
@@ -897,13 +870,6 @@ class BrowserActivity : Activity() {
             topMargin = dp(10)
         })
 
-        // One-hand dock: the actions people use constantly, in a floating glass pill.
-        buildBottomBar()
-        root.addView(bottomBar, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            bottomMargin = dp(10)
-        })
-        if (standaloneMode || !prefs.getBoolean(KEY_BOTTOM_BAR, true)) bottomBar.visibility = View.GONE
-
         setContentView(root)
 
         // Edge to edge is forced from Android 15 on: the root takes the status bar, the
@@ -932,7 +898,6 @@ class BrowserActivity : Activity() {
 
         topBar.post {
             topBarHeight = topBar.height
-            pageBottomPadding = if (::bottomBar.isInitialized && bottomBar.visibility == View.VISIBLE) dp(72) else 0
             settleChrome()
             (suggestPanel.layoutParams as? FrameLayout.LayoutParams)?.topMargin = topBarHeight
             suggestPanel.requestLayout()
@@ -941,8 +906,6 @@ class BrowserActivity : Activity() {
                 topBar.visibility = View.GONE
                 topBarHeight = 0
                 controlsBasePadding = 0
-                pageBottomPadding = 0
-                if (::bottomBar.isInitialized) bottomBar.visibility = View.GONE
                 pageArea.setPadding(0, 0, 0, 0)
                 suggestPanel.visibility = View.GONE
             }
@@ -1020,7 +983,6 @@ class BrowserActivity : Activity() {
     private fun renderActiveTab() {
         accountPageView = null
         hideFindBar()
-        stopHomeClock()
         if (tabs.isEmpty()) {
             tabs.add(BrowserTab())
             activeTab = 0
@@ -1101,12 +1063,12 @@ class BrowserActivity : Activity() {
             address.hint = "Incognito — search or type URL"
             address.setHintTextColor(incognitoHint)
             address.setTextColor(Color.WHITE)
-            address.background = omniboxBackground(incognitoPill, DynamicColor.tint(accent, 0.6f), 23)
+            address.background = rounded(incognitoPill, dp(22))
         } else {
             address.hint = "Search or type URL"
             address.setHintTextColor(muted)
             address.setTextColor(fg)
-            address.background = omniboxBackground(omnibox, divider, 23)
+            address.background = rounded(omnibox, dp(22))
         }
     }
 
@@ -1114,44 +1076,32 @@ class BrowserActivity : Activity() {
         if (!::tabsButton.isInitialized) return
         tabsButton.text = tabs.size.toString()
         tabsButton.contentDescription = "Tabs, " + tabs.size + " open"
-        updateBottomNav()
     }
 
     private fun buildHomePanel(): View {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
-            background = homeBackground()
+            setBackgroundColor(ntpBg)
             attachScrollHide(this)
         }
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(6), dp(18), dp(28))
+            setPadding(dp(16), dp(4), dp(16), dp(28))
+            setBackgroundColor(ntpBg)
         }
-        column.addView(buildHomeClock(), LinearLayout.LayoutParams(-1, -2))
         column.addView(buildWordmark(), LinearLayout.LayoutParams(-1, -2))
-        column.addView(buildHomeSearchBar(), LinearLayout.LayoutParams(-1, dp(58)))
-        // The new tab page is configurable: shortcuts, recents, news and downloads can
+        column.addView(buildHomeSearchBar(), LinearLayout.LayoutParams(-1, dp(56)))
+        // The new tab page is configurable: shortcuts, news, trending and downloads can
         // each be turned off from the New tab page settings.
         if (prefs.getBoolean(KEY_NTP_SHORTCUTS, true)) {
-            column.addView(homeSectionTitle("Shortcuts"), LinearLayout.LayoutParams(-1, -2).apply {
+            column.addView(buildMostVisitedCard(), LinearLayout.LayoutParams(-1, -2).apply {
                 topMargin = dp(18)
             })
-            column.addView(buildMostVisitedCard(), LinearLayout.LayoutParams(-1, -2))
-        }
-        if (prefs.getBoolean(KEY_NTP_RECENT, true)) {
-            val recent = buildRecentCard()
-            if (recent != null) {
-                column.addView(homeSectionTitle("Recent"), LinearLayout.LayoutParams(-1, -2).apply {
-                    topMargin = dp(16)
-                })
-                column.addView(recent, LinearLayout.LayoutParams(-1, -2))
-            }
         }
         if (prefs.getBoolean(KEY_NTP_NEWS, true)) {
-            column.addView(homeSectionTitle("Discover"), LinearLayout.LayoutParams(-1, -2).apply {
-                topMargin = dp(16)
+            column.addView(buildDiscoverFeed(), LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(14)
             })
-            column.addView(buildDiscoverFeed(), LinearLayout.LayoutParams(-1, -2))
         }
 
         if (!blockerReady) {
@@ -1161,160 +1111,13 @@ class BrowserActivity : Activity() {
         }
 
         if (prefs.getBoolean(KEY_NTP_DOWNLOADS, true)) {
-            column.addView(homeSectionTitle("Downloads"), LinearLayout.LayoutParams(-1, -2).apply {
-                topMargin = dp(16)
+            column.addView(buildHomeDownloadsCard(), LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(14)
             })
-            column.addView(buildHomeDownloadsCard(), LinearLayout.LayoutParams(-1, -2))
         }
 
         scroll.addView(column)
-        startHomeClock()
         return scroll
-    }
-
-    // ---- Premium new-tab page ------------------------------------------------
-
-    private fun buildHomeClock(): View {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(0, dp(16), 0, 0)
-        }
-        val time = TextView(this).apply {
-            text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-            textSize = 42f
-            setTextColor(fg)
-            gravity = Gravity.CENTER
-            typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
-            includeFontPadding = false
-            letterSpacing = 0.01f
-        }
-        homeClockView = time
-        box.addView(time, LinearLayout.LayoutParams(-2, -2))
-        box.addView(TextView(this).apply {
-            text = SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(Date())
-            textSize = 13f
-            setTextColor(muted)
-            gravity = Gravity.CENTER
-            letterSpacing = 0.03f
-            setPadding(0, dp(6), 0, 0)
-        }, LinearLayout.LayoutParams(-2, -2))
-        updateHomeClock()
-        return box
-    }
-
-    private fun updateHomeClock() {
-        val view = homeClockView ?: return
-        if (!view.isAttachedToWindow) return
-        view.text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-    }
-
-    private fun startHomeClock() {
-        stopHomeClock()
-        val runnable = object : Runnable {
-            override fun run() {
-                updateHomeClock()
-                homeClockHandler.postDelayed(this, 15_000L)
-            }
-        }
-        homeClockRunnable = runnable
-        homeClockHandler.post(runnable)
-    }
-
-    private fun stopHomeClock() {
-        homeClockRunnable?.let { homeClockHandler.removeCallbacks(it) }
-        homeClockRunnable = null
-    }
-
-    private fun homeSectionTitle(text: String): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 12f
-        setTextColor(muted)
-        letterSpacing = 0.09f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setPadding(dp(6), 0, 0, dp(8))
-    }
-
-    private fun homeBackground(): Drawable {
-        val key = prefs.getString(KEY_NTP_WALLPAPER, "aurora") ?: "aurora"
-        val colors = when (key) {
-            "midnight" -> if (darkMode) intArrayOf(0xFF070B1A.toInt(), 0xFF0D1430.toInt(), 0xFF181038.toInt())
-            else intArrayOf(0xFFEDF1FF.toInt(), 0xFFF3EEFF.toInt(), 0xFFEAF3FF.toInt())
-            "ocean" -> if (darkMode) intArrayOf(0xFF04131E.toInt(), 0xFF072436.toInt(), 0xFF0A3146.toInt())
-            else intArrayOf(0xFFE6F6FB.toInt(), 0xFFE4F0FB.toInt(), 0xFFEDF7FF.toInt())
-            "sunset" -> if (darkMode) intArrayOf(0xFF1A1026.toInt(), 0xFF2A1428.toInt(), 0xFF170F1E.toInt())
-            else intArrayOf(0xFFFFF1F2.toInt(), 0xFFFFEFF8.toInt(), 0xFFF1F0FF.toInt())
-            else -> if (darkMode) intArrayOf(0xFF0A1220.toInt(), 0xFF0D1A2B.toInt(), 0xFF11162A.toInt())
-            else intArrayOf(0xFFEAF2FF.toInt(), 0xFFF0F6FF.toInt(), 0xFFF7F2FF.toInt())
-        }
-        return GradientDrawable(GradientDrawable.Orientation.TL_BR, colors)
-    }
-
-    private fun buildRecentCard(): View? {
-        val history = loadHistory()
-        if (history.isEmpty()) return null
-        val seen = mutableSetOf<String>()
-        val entries = history.filter { seen.add(it.url.substringBefore('#')) }.take(5)
-        if (entries.isEmpty()) return null
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            background = roundedStroke(ntpCard, dp(26), divider, dp(1))
-            elevation = dp(1).toFloat()
-        }
-        entries.forEach { entry ->
-            val host = try {
-                Uri.parse(entry.url).host?.removePrefix("www.")
-            } catch (_: Throwable) {
-                null
-            } ?: entry.url
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8), dp(9), dp(8), dp(9))
-                isClickable = true
-                isFocusable = true
-                contentDescription = entry.title.ifBlank { host }
-                attachPressFeedback(this)
-                setOnClickListener {
-                    Haptics.toggle(this@BrowserActivity, prefs)
-                    navigate(entry.url)
-                }
-            }
-            row.addView(TextView(this).apply {
-                text = host.take(1).uppercase(Locale.ROOT)
-                textSize = 14f
-                setTextColor(onAccent)
-                gravity = Gravity.CENTER
-                typeface = Typeface.DEFAULT_BOLD
-                background = circle(accent)
-            }, LinearLayout.LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(12) })
-            val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            labels.addView(TextView(this).apply {
-                text = entry.title.ifBlank { host }
-                textSize = 14f
-                setTextColor(fg)
-                setSingleLine(true)
-                ellipsize = TextUtils.TruncateAt.END
-            }, LinearLayout.LayoutParams(-1, -2))
-            labels.addView(TextView(this).apply {
-                text = host
-                textSize = 11.5f
-                setTextColor(muted)
-                setSingleLine(true)
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, dp(2), 0, 0)
-            }, LinearLayout.LayoutParams(-1, -2))
-            row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
-            row.addView(TextView(this).apply {
-                text = relativeTime(entry.time)
-                textSize = 11f
-                setTextColor(muted)
-                setPadding(dp(8), 0, 0, 0)
-            })
-            card.addView(row, LinearLayout.LayoutParams(-1, -2))
-        }
-        return card
     }
 
     private fun buildBlockerNotice(): View {
@@ -1354,27 +1157,17 @@ class BrowserActivity : Activity() {
         val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = omniboxBackground(ntpPill, DynamicColor.tint(accent, 0.4f), 29)
-            setPadding(dp(18), 0, dp(18), 0)
-            elevation = dp(2).toFloat()
+            background = rounded(ntpPill, dp(28))
+            setPadding(dp(20), 0, dp(20), 0)
             isClickable = true
             isFocusable = true
             contentDescription = "Search or type a URL"
-            attachPressFeedback(this)
-            setOnClickListener {
-                Haptics.toggle(this@BrowserActivity, prefs)
-                openHomeSearch()
-            }
+            setOnClickListener { openHomeSearch() }
         }
-        pill.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_search)
-            setColorFilter(accent)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }, LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(12) })
         pill.addView(TextView(this).apply {
             text = "Search or type a URL"
             textSize = 16f
-            setTextColor(muted)
+            setTextColor(fg)
             setSingleLine(true)
             ellipsize = TextUtils.TruncateAt.END
         }, LinearLayout.LayoutParams(0, -2, 1f))
@@ -1384,9 +1177,8 @@ class BrowserActivity : Activity() {
     private fun buildMostVisitedCard(): View {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(14), dp(8), dp(8))
-            background = roundedStroke(ntpCard, dp(26), divider, dp(1))
-            elevation = dp(1).toFloat()
+            setPadding(dp(6), dp(16), dp(6), dp(6))
+            background = rounded(ntpCard, dp(26))
         }
         val strip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1870,14 +1662,6 @@ class BrowserActivity : Activity() {
             rebuildHome()
         })
         body.addView(switchRow(
-            "Recent sites",
-            "Show pages you visited recently",
-            prefs.getBoolean(KEY_NTP_RECENT, true)
-        ) { checked ->
-            prefs.edit().putBoolean(KEY_NTP_RECENT, checked).apply()
-            rebuildHome()
-        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-        body.addView(switchRow(
             "News and stories",
             "Show the discover feed under your shortcuts",
             prefs.getBoolean(KEY_NTP_NEWS, true)
@@ -2110,24 +1894,19 @@ class BrowserActivity : Activity() {
             isClickable = true
             isFocusable = true
             contentDescription = shortcut.label
-            attachPressFeedback(this)
-            setOnClickListener {
-                Haptics.toggle(this@BrowserActivity, prefs)
-                navigate(shortcut.url)
-            }
+            setOnClickListener { navigate(shortcut.url) }
             setOnLongClickListener {
-                Haptics.longPress(this, prefs)
                 showShortcutOptions(shortcut)
                 true
             }
         }
         val frame = FrameLayout(this).apply {
-            background = roundedStroke(ntpTint(), dp(18), divider, dp(1))
+            background = circle(ntpTint())
             clipToOutline = true
         }
         val icon = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setPadding(dp(13), dp(13), dp(13), dp(13))
+            setPadding(dp(14), dp(14), dp(14), dp(14))
         }
         val cached = faviconCache.get(shortcut.url)
         if (cached != null) icon.setImageBitmap(cached) else loadShortcutIcon(shortcut, icon)
@@ -2152,13 +1931,9 @@ class BrowserActivity : Activity() {
             isClickable = true
             isFocusable = true
             contentDescription = "Add a shortcut"
-            attachPressFeedback(this)
-            setOnClickListener {
-                Haptics.toggle(this@BrowserActivity, prefs)
-                showShortcutEditor(null)
-            }
+            setOnClickListener { showShortcutEditor(null) }
         }
-        val frame = FrameLayout(this).apply { background = roundedStroke(ntpTint(), dp(18), divider, dp(1)) }
+        val frame = FrameLayout(this).apply { background = circle(ntpTint()) }
         frame.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_add)
             setColorFilter(muted)
@@ -2351,11 +2126,10 @@ class BrowserActivity : Activity() {
         homeSpacer?.visibility = if (home) View.VISIBLE else View.GONE
         // The new-tab canvas runs edge to edge, status bar and toolbar included.
         val chrome = if (home) ntpBg else bg
-        topBar.background = toolbarBackground(home)
+        topBar.setBackgroundColor(chrome)
         window.statusBarColor = chrome
         if (::root.isInitialized) root.setBackgroundColor(chrome)
         if (::contentArea.isInitialized) contentArea.setBackgroundColor(chrome)
-        updateBottomNav()
         topBar.post {
             if (!::topBar.isInitialized) return@post
             topBarHeight = topBar.height
@@ -2484,7 +2258,6 @@ class BrowserActivity : Activity() {
                     if (tabs.getOrNull(activeTab) === tab) {
                         this@BrowserActivity.progress.visibility = View.GONE
                         hideRefreshIndicator()
-                        updateBottomNav()
                     }
                     // Coming back to a page that had to be loaded again: put the reader where
                     // they left it instead of at the top of the site.
@@ -4009,8 +3782,6 @@ class BrowserActivity : Activity() {
         }
         searchMode = true
         showToolbar()
-        // The one-hand dock steps aside while the keyboard and suggestions are up.
-        if (::bottomBar.isInitialized) bottomBar.visibility = View.GONE
         // v1.4: grow the address bar slightly as search mode opens. The
         // collapse on exit is intentionally skipped: exitSearchMode resets
         // the address alpha/scale itself, and a second animation would fight it.
@@ -4051,9 +3822,6 @@ class BrowserActivity : Activity() {
             address.scaleX = 1f
         }
         setToolbarControlsVisible(true)
-        if (::bottomBar.isInitialized && !standaloneMode && prefs.getBoolean(KEY_BOTTOM_BAR, true)) {
-            bottomBar.visibility = View.VISIBLE
-        }
         searchScrim?.let { scrim ->
             scrim.animate().cancel()
             scrim.alpha = 0f
@@ -4436,25 +4204,9 @@ class BrowserActivity : Activity() {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 controlsTouchActive = true
                 controlsHandler.removeCallbacks(controlsScrollEnd)
-                // A press that lands on the toolbar pins it open until the finger lifts.
-                val barTouched = if (::topBar.isInitialized && topBar.visibility == View.VISIBLE) {
-                    val loc = IntArray(2)
-                    topBar.getLocationOnScreen(loc)
-                    ev.rawY >= loc[1] && ev.rawY <= loc[1] + topBar.height &&
-                        ev.rawY >= 0f
-                } else false
-                if (barTouched) {
-                    controlsTouchHold = true
-                    pendingScrollAccum = 0f
-                    pendingScrollDir = 0
-                    if (topControlsOffset != 0f) {
-                        updateTopControlsState(permitted = 0, shown = true, animate = true)
-                    }
-                }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 controlsTouchActive = false
-                controlsTouchHold = false
                 if (scrollSequenceActive) scheduleScrollEnd()
             }
         }
@@ -4506,13 +4258,6 @@ class BrowserActivity : Activity() {
     private fun onPageScroll(delta: Float, atTop: Boolean) {
         if (topBarHeight == 0 || !::topBar.isInitialized) return
         if (fullscreenHolder != null || pageImmersive) return
-        if (controlsTouchHold) return
-        if (!prefs.getBoolean(KEY_AUTO_HIDE, true)) {
-            if (toolbarHidden || topControlsOffset != 0f) {
-                updateTopControlsState(permitted = 0, shown = true, animate = true)
-            }
-            return
-        }
         if (android.os.SystemClock.uptimeMillis() < controlsSuppressScrollUntil) return
         if (toolbarAnimating && !controlsTouchActive) return
         if (!::address.isInitialized) return
@@ -4521,23 +4266,12 @@ class BrowserActivity : Activity() {
         if (address.hasFocus() || activeOverlay != null || accountPageView != null) return
         if (findBar != null) return
         if (atTop) {
-            pendingScrollAccum = 0f
-            pendingScrollDir = 0
             // The page has nowhere to scroll up to, so the bar is shown and stays shown.
             updateTopControlsState(permitted = 1, shown = true, animate = true)
             return
         }
         // Away from the top the bar is free again, so scrolling can hide it.
         controlsPermittedState = 0
-        // Tiny opposing jitters must not start a hide/show animation. Wait until the
-        // gesture has moved in one direction past a small threshold.
-        val dir = if (delta > 0f) 1 else -1
-        if (dir != pendingScrollDir) {
-            pendingScrollDir = dir
-            pendingScrollAccum = 0f
-        }
-        pendingScrollAccum += kotlin.math.abs(delta)
-        if (!scrollSequenceActive && pendingScrollAccum < scrollMicroThreshold) return
         beginScrollSequence()
         scrollBy(delta)
         scheduleScrollEnd()
@@ -4559,10 +4293,8 @@ class BrowserActivity : Activity() {
     }
 
     private fun endScrollSequence() {
-        if (!scrollSequenceActive || controlsTouchActive || controlsTouchHold) return
+        if (!scrollSequenceActive || controlsTouchActive) return
         scrollSequenceActive = false
-        pendingScrollAccum = 0f
-        pendingScrollDir = 0
         scrollEnd()
     }
 
@@ -4626,9 +4358,9 @@ class BrowserActivity : Activity() {
     // can never disagree.
     private fun applyPageAreaPadding(topPadding: Int) {
         if (!::pageArea.isInitialized) return
-        if (pageArea.paddingTop != topPadding || pageArea.paddingBottom != pageBottomPadding) {
+        if (pageArea.paddingTop != topPadding) {
             controlsSuppressScrollUntil = android.os.SystemClock.uptimeMillis() + 100L
-            pageArea.setPadding(0, topPadding, 0, pageBottomPadding)
+            pageArea.setPadding(0, topPadding, 0, 0)
         }
     }
 
@@ -4775,8 +4507,6 @@ class BrowserActivity : Activity() {
         resetTopControlsAnimation()
         scrollSequenceActive = false
         controlsScrollDelta = 0f
-        pendingScrollAccum = 0f
-        pendingScrollDir = 0
         if (topBarHeight <= 0) return
         controlsBasePadding = if (toolbarHidden) 0 else topBarHeight
         applyPageAreaPadding(controlsBasePadding)
@@ -4872,13 +4602,10 @@ class BrowserActivity : Activity() {
         val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(bg, dp(28))
-            clipToOutline = true
-            elevation = dp(18).toFloat()
-            setPadding(dp(16), dp(8), dp(16), dp(16))
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
         }
         overlay.setOnClickListener { hideOverlay(overlay) }
-        panel.addView(sheetHandle(), LinearLayout.LayoutParams(-1, -2))
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -4886,26 +4613,22 @@ class BrowserActivity : Activity() {
         }
         header.addView(TextView(this).apply {
             text = "Tabs"
-            textSize = 22f
+            textSize = 20f
             setTextColor(fg)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(TextView(this).apply {
-            text = "+ New tab"
-            textSize = 13f
-            setTextColor(onAccent)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = rounded(accent, dp(18))
+            text = "New tab"
+            textSize = 14f
+            setTextColor(accent)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             isClickable = true
-            isFocusable = true
-            attachPressFeedback(this)
             setOnClickListener {
-                Haptics.toggle(this@BrowserActivity, prefs)
                 hideOverlay(overlay)
                 addTab()
             }
-        }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+        })
         header.addView(glyphButton("\u2715") { hideOverlay(overlay) }, LinearLayout.LayoutParams(dp(40), dp(40)))
         panel.addView(header, LinearLayout.LayoutParams(-1, -2))
         val search = EditText(this).apply {
@@ -5060,21 +4783,13 @@ class BrowserActivity : Activity() {
                 val title = tab.title.ifBlank {
                     if (tab.incognito) "New incognito tab" else "New tab"
                 }
-                val active = index == activeTab
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.TOP
-                    background = roundedStroke(
-                        if (active) raised else surface,
-                        dp(20),
-                        if (active) accent else divider,
-                        dp(if (active) 2 else 1)
-                    )
+                    background = rounded(if (index == activeTab) raised else surface, dp(12))
                     clipToOutline = true
-                    elevation = dp(if (active) 6 else 2).toFloat()
-                    setPadding(dp(6), dp(6), dp(6), 0)
+                    elevation = dp(if (index == activeTab) 4 else 1).toFloat()
                     isClickable = true
-                    attachPressFeedback(this)
                     setOnClickListener {
                         val target = tabs[index]
                         pendingLockedTabUrl = target.url
@@ -5099,7 +4814,7 @@ class BrowserActivity : Activity() {
 
                 // Big page picture at the top of the card, like Chrome.
                 val shotWrap = FrameLayout(this).apply {
-                    background = rounded(if (darkMode) Color.rgb(28, 35, 50) else Color.rgb(237, 241, 248), dp(15))
+                    background = rounded(if (darkMode) Color.rgb(40, 42, 46) else Color.rgb(241, 243, 244), dp(12))
                     clipToOutline = true
                 }
                 val thumb = tab.thumbnail
@@ -5122,7 +4837,7 @@ class BrowserActivity : Activity() {
                 val titleRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(4), dp(8), dp(2), dp(8))
+                    setPadding(dp(10), dp(8), dp(4), dp(8))
                 }
                 tab.icon?.let { icon ->
                     titleRow.addView(ImageView(this).apply {
@@ -5130,23 +4845,12 @@ class BrowserActivity : Activity() {
                         scaleType = ImageView.ScaleType.FIT_CENTER
                     }, LinearLayout.LayoutParams(dp(16), dp(16)).apply { rightMargin = dp(7) })
                 }
-                if (tab.incognito) {
-                    titleRow.addView(TextView(this).apply {
-                        text = "Private"
-                        textSize = 9.5f
-                        setTextColor(incognitoHint)
-                        typeface = Typeface.DEFAULT_BOLD
-                        background = rounded(incognitoPill, dp(8))
-                        setPadding(dp(6), dp(2), dp(6), dp(2))
-                    }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
-                }
                 titleRow.addView(TextView(this).apply {
                     text = title +
                         (if (tab.group.isNotBlank()) "  ·  " + tab.group else "") +
                         (if (inactive) "  ·  Inactive" else "")
                     textSize = 12.5f
-                    setTextColor(if (active) accent else if (inactive) muted else fg)
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setTextColor(if (inactive) muted else fg)
                     setSingleLine(true)
                     ellipsize = TextUtils.TruncateAt.END
                 }, LinearLayout.LayoutParams(0, -2, 1f))
@@ -5256,10 +4960,10 @@ class BrowserActivity : Activity() {
             }, LinearLayout.LayoutParams(-1, -2))
         }
 
-        val scroll = ScrollView(this).apply { setBackgroundColor(Color.TRANSPARENT) }
+        val scroll = ScrollView(this).apply { setBackgroundColor(bg) }
         scroll.addView(list)
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1).apply { topMargin = dp(18) })
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
         showOverlay(overlay)
     }
 
@@ -5891,13 +5595,10 @@ class BrowserActivity : Activity() {
         val overlay = FrameLayout(this).apply { setBackgroundColor(scrim) }
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(bg, dp(28))
-            clipToOutline = true
-            elevation = dp(18).toFloat()
-            setPadding(dp(16), dp(8), dp(16), dp(16))
+            setBackgroundColor(bg)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
         }
         overlay.setOnClickListener { hideOverlay(overlay) }
-        panel.addView(sheetHandle(), LinearLayout.LayoutParams(-1, -2))
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -6020,14 +5721,11 @@ class BrowserActivity : Activity() {
             })
         }
 
-        body.addView(sectionLabel("APPEARANCE"))
         val engineRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
             isClickable = true
-            isFocusable = true
-            background = rounded(surface, dp(16))
-            attachPressFeedback(this)
+            background = rounded(surface, dp(14))
         }
         engineRow.addView(TextView(this).apply {
             text = "Search engine"
@@ -6062,9 +5760,7 @@ class BrowserActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
             isClickable = true
-            isFocusable = true
-            background = rounded(surface, dp(16))
-            attachPressFeedback(this)
+            background = rounded(surface, dp(14))
         }
         themeRow.addView(TextView(this).apply {
             text = "Dark mode"
@@ -6094,98 +5790,7 @@ class BrowserActivity : Activity() {
         }
         body.addView(themeRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
-        val accentRow = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            isClickable = true
-            isFocusable = true
-            background = rounded(surface, dp(16))
-            attachPressFeedback(this)
-        }
-        accentRow.addView(TextView(this).apply {
-            text = "Accent color"
-            textSize = 15f
-            setTextColor(fg)
-        })
-        val accentPreset = DynamicColor.accentPreset(prefs)
-        val accentValue = TextView(this).apply {
-            text = accentPreset.label
-            textSize = 12f
-            setTextColor(accent)
-            setPadding(0, dp(3), 0, 0)
-        }
-        accentRow.addView(accentValue)
-        accentRow.setOnClickListener {
-            val names = DynamicColor.ACCENT_PRESETS.map { it.label }.toTypedArray()
-            val checked = DynamicColor.ACCENT_PRESETS
-                .indexOfFirst { it.key == DynamicColor.accentPreset(prefs).key }.coerceAtLeast(0)
-            AlertDialog.Builder(this)
-                .setTitle("Accent color")
-                .setSingleChoiceItems(names, checked) { dialog, which ->
-                    DynamicColor.saveAccentPreset(prefs, DynamicColor.ACCENT_PRESETS[which].key)
-                    dialog.dismiss()
-                    recreate()
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
-        }
-        body.addView(accentRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-
-        val wallpaperKeys = arrayOf("aurora", "ocean", "sunset", "midnight")
-        val wallpaperNames = arrayOf("Aurora", "Ocean", "Sunset", "Midnight")
-        val wallpaperRow = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            isClickable = true
-            isFocusable = true
-            background = rounded(surface, dp(16))
-            attachPressFeedback(this)
-        }
-        wallpaperRow.addView(TextView(this).apply {
-            text = "Home wallpaper"
-            textSize = 15f
-            setTextColor(fg)
-        })
-        val wallpaperCurrent = prefs.getString(KEY_NTP_WALLPAPER, "aurora") ?: "aurora"
-        wallpaperRow.addView(TextView(this).apply {
-            text = wallpaperNames[wallpaperKeys.indexOf(wallpaperCurrent).coerceAtLeast(0)]
-            textSize = 12f
-            setTextColor(accent)
-            setPadding(0, dp(3), 0, 0)
-        })
-        wallpaperRow.setOnClickListener {
-            val current = prefs.getString(KEY_NTP_WALLPAPER, "aurora") ?: "aurora"
-            val checked = wallpaperKeys.indexOf(current).coerceAtLeast(0)
-            AlertDialog.Builder(this)
-                .setTitle("Home wallpaper")
-                .setSingleChoiceItems(wallpaperNames, checked) { dialog, which ->
-                    prefs.edit().putString(KEY_NTP_WALLPAPER, wallpaperKeys[which]).apply()
-                    dialog.dismiss()
-                    rebuildHome()
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
-        }
-        body.addView(wallpaperRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-
-        body.addView(switchRow(
-            "Auto-hide toolbar",
-            "Hide the toolbar while you scroll down",
-            prefs.getBoolean(KEY_AUTO_HIDE, true)
-        ) { value ->
-            prefs.edit().putBoolean(KEY_AUTO_HIDE, value).apply()
-            if (!value) showToolbar()
-        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-        body.addView(switchRow(
-            "Bottom navigation",
-            "One-hand dock: back, forward, home, tabs and menu",
-            prefs.getBoolean(KEY_BOTTOM_BAR, true)
-        ) { value ->
-            prefs.edit().putBoolean(KEY_BOTTOM_BAR, value).apply()
-            applyBottomBarPreference()
-        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-
-        body.addView(sectionLabel("MOTION & MORE"))
+        body.addView(sectionLabel("UNIQ 1.4"))
         body.addView(switchRow(
             "Animations",
             "Springy toolbar, panels and tab cards",
@@ -6411,8 +6016,7 @@ class BrowserActivity : Activity() {
         scroll.addView(body)
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        scroll.setBackgroundColor(Color.TRANSPARENT)
-        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1).apply { topMargin = dp(14) })
+        overlay.addView(panel, FrameLayout.LayoutParams(-1, -1))
         showOverlay(overlay)
     }
 
@@ -6451,14 +6055,8 @@ class BrowserActivity : Activity() {
             isClickable = true
             isFocusable = true
             alpha = if (enabled) 1f else 0.35f
-            background = circle(raised)
-            attachPressFeedback(this)
-            setOnClickListener {
-                if (enabled) {
-                    Haptics.toggle(this@BrowserActivity, prefs)
-                    action()
-                }
-            }
+            background = circle(surface)
+            setOnClickListener { if (enabled) action() }
         }
         frame.addView(ImageView(this).apply {
             setImageResource(icon)
@@ -7519,25 +7117,18 @@ class BrowserActivity : Activity() {
     private fun sectionLabel(text: String): TextView = TextView(this).apply {
         this.text = text
         textSize = 11f
-        setTextColor(accent)
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        letterSpacing = 0.1f
-        setPadding(dp(6), dp(18), 0, dp(6))
+        setTextColor(muted)
+        letterSpacing = 0.08f
+        setPadding(dp(4), dp(18), 0, dp(6))
     }
 
     private fun settingsRow(label: String, detail: String? = null, action: () -> Unit): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
-            minimumHeight = dp(48)
-            gravity = Gravity.CENTER_VERTICAL
             isClickable = true
             isFocusable = true
-            attachPressFeedback(this)
-            setOnClickListener {
-                Haptics.toggle(this@BrowserActivity, prefs)
-                action()
-            }
+            setOnClickListener { action() }
         }
         row.addView(TextView(this).apply {
             text = label
@@ -7766,11 +7357,6 @@ class BrowserActivity : Activity() {
             }
         }
         if (!standaloneMode) sync?.start()
-        if (tabs.getOrNull(activeTab)?.url?.isBlank() == true) {
-            updateHomeClock()
-            startHomeClock()
-        }
-        updateBottomNav()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -7835,7 +7421,6 @@ class BrowserActivity : Activity() {
         if (!standaloneMode) saveSession()
         if (appLockEnabled && !authenticating && !isChangingConfigurations) appLocked = true
         sync?.stop()
-        stopHomeClock()
         super.onPause()
     }
 
@@ -7950,7 +7535,7 @@ class BrowserActivity : Activity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(0, dp(10), 0, dp(18))
+            setPadding(0, dp(22), 0, dp(24))
         }
         val colors = if (darkMode) {
             intArrayOf(
@@ -8281,88 +7866,44 @@ class BrowserActivity : Activity() {
             topControlsOffset = 0f
             controlsBasePadding = topBarHeight
             controlsPermittedState = 0
-            if (topBarHeight > 0) pageArea.setPadding(0, topBarHeight, 0, pageBottomPadding)
+            if (topBarHeight > 0) pageArea.setPadding(0, topBarHeight, 0, 0)
             pageArea.getChildAt(0)?.translationY = 0f
         }
         applySystemBars()
     }
 
-    private fun iconButton(
-        icon: Int,
-        label: String? = null,
-        bgColor: Int = 0,
-        iconTint: Int = fg,
-        action: () -> Unit
-    ): FrameLayout {
-        // No rectangular ripple: round icons get a scale press instead of a boxed ripple.
+    private fun iconButton(icon: Int, label: String? = null, action: () -> Unit): FrameLayout {
+        // No selectable background: its rectangular ripple was visible as a box around
+        // the round toolbar icons every time one was tapped.
         val frame = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
             // Toolbar buttons are icon-only, so screen readers need the name spelled out.
             if (label != null) contentDescription = label
-            if (bgColor != 0) {
-                background = circle(bgColor)
-                clipToOutline = true
-            }
-            attachPressFeedback(this)
-            setOnClickListener {
-                Haptics.toggle(this@BrowserActivity, prefs)
-                action()
-            }
+            setOnClickListener { action() }
         }
         frame.addView(ImageView(this).apply {
             setImageResource(icon)
-            setColorFilter(iconTint)
+            setColorFilter(fg)
             scaleType = ImageView.ScaleType.FIT_CENTER
-        }, FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER))
+        }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
         return frame
     }
 
-    // Press-and-hold scale feedback shared by buttons, cards and rows.
-    private fun attachPressFeedback(view: View) {
-        view.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    if (MotionKit.animationsEnabled(this, prefs)) {
-                        v.animate().cancel()
-                        v.animate().scaleX(0.93f).scaleY(0.93f).setDuration(90L)
-                            .setInterpolator(DecelerateInterpolator()).start()
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    v.animate().cancel()
-                    if (MotionKit.animationsEnabled(this, prefs)) {
-                        v.animate().scaleX(1f).scaleY(1f).setDuration(190L)
-                            .setInterpolator(android.view.animation.OvershootInterpolator(2.2f)).start()
-                    } else {
-                        v.scaleX = 1f
-                        v.scaleY = 1f
-                    }
-                }
-            }
-            false
-        }
-    }
-
     private fun tabCountBox(): GradientDrawable = GradientDrawable().apply {
-        setColor(DynamicColor.tint(accent, 0.14f))
-        cornerRadius = dp(12).toFloat()
-        setStroke(dp(1), DynamicColor.tint(accent, 0.7f))
+        setColor(bg)
+        cornerRadius = dp(8).toFloat()
+        setStroke(dp(2), fg)
     }
 
     private fun glyphButton(label: String, action: () -> Unit): TextView = TextView(this).apply {
         text = label
-        textSize = 22f
+        textSize = 24f
         setTextColor(fg)
         gravity = Gravity.CENTER
-        background = circle(surface)
         isClickable = true
         isFocusable = true
-        attachPressFeedback(this)
-        setOnClickListener {
-            Haptics.toggle(this@BrowserActivity, prefs)
-            action()
-        }
+        setOnClickListener { action() }
     }
 
     private fun rounded(color: Int, radius: Int): GradientDrawable = GradientDrawable().apply {
@@ -8370,160 +7911,9 @@ class BrowserActivity : Activity() {
         cornerRadius = radius.toFloat()
     }
 
-    private fun roundedStroke(
-        color: Int,
-        radius: Int,
-        strokeColor: Int,
-        strokeWidth: Int = 1
-    ): GradientDrawable = GradientDrawable().apply {
-        setColor(color)
-        cornerRadius = radius.toFloat()
-        setStroke(strokeWidth, strokeColor)
-    }
-
     private fun circle(color: Int): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
         setColor(color)
-    }
-
-    private fun blend(base: Int, mix: Int, amount: Float): Int {
-        val a = amount.coerceIn(0f, 1f)
-        return Color.rgb(
-            (Color.red(base) * (1f - a) + Color.red(mix) * a).toInt(),
-            (Color.green(base) * (1f - a) + Color.green(mix) * a).toInt(),
-            (Color.blue(base) * (1f - a) + Color.blue(mix) * a).toInt()
-        )
-    }
-
-    // Frosted toolbar surface: a soft top-to-bottom gradient over the theme background.
-    private fun toolbarBackground(home: Boolean): Drawable {
-        val base = if (home) ntpBg else bg
-        val top = if (darkMode) blend(base, Color.WHITE, 0.04f) else blend(base, Color.WHITE, 0.5f)
-        return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(top, base)).apply {
-            setStroke(dp(1), DynamicColor.tint(divider, 0.85f))
-        }
-    }
-
-    // Rounded address bar with a subtle top highlight and a thin accent-tinted rim.
-    private fun omniboxBackground(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            orientation = GradientDrawable.Orientation.TOP_BOTTOM
-            colors = intArrayOf(
-                blend(fill, Color.WHITE, if (darkMode) 0.05f else 0.35f),
-                fill
-            )
-            cornerRadius = dp(radiusDp).toFloat()
-            setStroke(dp(1), stroke)
-        }
-
-    private fun sheetHandle(): View = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        gravity = Gravity.CENTER_HORIZONTAL
-        setPadding(0, dp(6), 0, dp(10))
-        addView(View(this@BrowserActivity).apply {
-            background = rounded(muted, dp(2))
-            alpha = 0.4f
-        }, LinearLayout.LayoutParams(dp(40), dp(4)))
-    }
-
-    // ---- Bottom navigation dock ---------------------------------------------
-
-    private fun buildBottomBar() {
-        bottomBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(5), dp(6), dp(5))
-            background = roundedStroke(
-                if (darkMode) Color.argb(238, 21, 27, 38) else Color.argb(244, 255, 255, 255),
-                dp(30), divider, dp(1)
-            )
-            elevation = dp(12).toFloat()
-        }
-        val backItem = bottomNavItem(R.drawable.ic_arrow_back, "Back") {
-            val web = tabs.getOrNull(activeTab)?.webView
-            if (web?.canGoBack() == true) goBack() else showHome()
-        }
-        bottomBackButton = backItem
-        val forwardItem = bottomNavItem(R.drawable.ic_arrow_forward, "Forward") {
-            val web = tabs.getOrNull(activeTab)?.webView
-            if (web != null && web.canGoForward()) web.goForward()
-        }
-        bottomForwardButton = forwardItem
-        bottomBar.addView(backItem, LinearLayout.LayoutParams(dp(50), dp(50)))
-        bottomBar.addView(forwardItem, LinearLayout.LayoutParams(dp(50), dp(50)))
-        bottomBar.addView(
-            bottomNavItem(R.drawable.ic_home, "Home") { showHome() },
-            LinearLayout.LayoutParams(dp(50), dp(50))
-        )
-        val tabsSlot = FrameLayout(this)
-        tabsSlot.addView(
-            bottomNavItem(R.drawable.ic_tabs, "Tabs") { showTabSwitcher() },
-            FrameLayout.LayoutParams(-1, -1)
-        )
-        val badge = TextView(this).apply {
-            text = tabs.size.toString()
-            textSize = 9.5f
-            setTextColor(onAccent)
-            gravity = Gravity.CENTER
-            typeface = Typeface.DEFAULT_BOLD
-            background = circle(accent)
-            visibility = View.GONE
-        }
-        bottomTabsButton = badge
-        tabsSlot.addView(
-            badge,
-            FrameLayout.LayoutParams(dp(18), dp(18), Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(5)
-                rightMargin = dp(5)
-            }
-        )
-        bottomBar.addView(tabsSlot, LinearLayout.LayoutParams(dp(50), dp(50)))
-        bottomBar.addView(
-            bottomNavItem(R.drawable.ic_more_vert, "Menu") { showSidebar() },
-            LinearLayout.LayoutParams(dp(50), dp(50))
-        )
-        updateBottomNav()
-    }
-
-    private fun bottomNavItem(icon: Int, label: String, action: () -> Unit): FrameLayout {
-        val frame = FrameLayout(this).apply {
-            isClickable = true
-            isFocusable = true
-            contentDescription = label
-            background = circle(if (darkMode) Color.rgb(31, 39, 54) else Color.rgb(241, 244, 250))
-            attachPressFeedback(this)
-            setOnClickListener {
-                Haptics.toggle(this@BrowserActivity, prefs)
-                action()
-            }
-        }
-        frame.addView(ImageView(this).apply {
-            setImageResource(icon)
-            setColorFilter(fg)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }, FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER))
-        return frame
-    }
-
-    private fun updateBottomNav() {
-        if (!::bottomBar.isInitialized) return
-        val onHome = tabs.getOrNull(activeTab)?.url?.isBlank() == true
-        val web = tabs.getOrNull(activeTab)?.webView
-        bottomBackButton?.alpha = if (onHome) 0.5f else 1f
-        bottomForwardButton?.alpha = if (!onHome && web?.canGoForward() == true) 1f else 0.42f
-        bottomTabsButton?.apply {
-            text = tabs.size.toString()
-            visibility = if (tabs.size > 1) View.VISIBLE else View.GONE
-        }
-    }
-
-    private fun applyBottomBarPreference() {
-        if (!::bottomBar.isInitialized) return
-        val show = !standaloneMode && prefs.getBoolean(KEY_BOTTOM_BAR, true)
-        bottomBar.visibility = if (show) View.VISIBLE else View.GONE
-        pageBottomPadding = if (show) dp(72) else 0
-        settleChrome()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -8591,8 +7981,6 @@ class BrowserActivity : Activity() {
         }
         PlaybackControls.unregister(this, mediaControlReceiver)
         mediaControlReceiver = null
-        stopHomeClock()
-        homeClockHandler.removeCallbacksAndMessages(null)
         uiScope.cancel()
         super.onDestroy()
     }
@@ -9177,8 +8565,7 @@ class BrowserActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(10), dp(8), dp(10))
-            background = rounded(surface, dp(16))
+            setPadding(dp(14), dp(9), dp(6), dp(9))
         }
         val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         labels.addView(TextView(this).apply {
@@ -10975,10 +10362,6 @@ class BrowserActivity : Activity() {
         const val KEY_NTP_NEWS = "ntp_news"
         const val KEY_NTP_TRENDING = "ntp_trending"
         const val KEY_NTP_DOWNLOADS = "ntp_downloads"
-        const val KEY_NTP_RECENT = "uniq14_ntp_recent"
-        const val KEY_NTP_WALLPAPER = "uniq14_ntp_wallpaper"
-        const val KEY_BOTTOM_BAR = "uniq14_bottom_bar"
-        const val KEY_AUTO_HIDE = "uniq14_auto_hide_toolbar"
         const val KEY_REMOTE_SUGGESTIONS = "remote_suggestions"
         const val KEY_LOCAL_SUGGESTIONS = "local_suggestions"
         const val KEY_TRANSLATE_PROMPTS = "translate_prompts"
