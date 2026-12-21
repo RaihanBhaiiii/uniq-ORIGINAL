@@ -918,7 +918,9 @@ class BrowserActivity : Activity() {
             val height = topBar.height
             if (height > 0 && height != topBarHeight) {
                 topBar.post {
-                    if (!::topBar.isInitialized || toolbarAnimating) return@post
+                    if (!::topBar.isInitialized || toolbarAnimating ||
+                        scrollSequenceActive || controlsTouchActive
+                    ) return@post
                     settleChrome()
                 }
             }
@@ -4201,7 +4203,19 @@ class BrowserActivity : Activity() {
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+            MotionEvent.ACTION_DOWN -> {
+                val pageTouch = !isTouchInsideTopBar(ev)
+                controlsTouchActive = pageTouch
+                controlsHandler.removeCallbacks(controlsScrollEnd)
+                // A new page gesture owns the chrome from this point. Stop an older settle
+                // at its current offset instead of letting it fight the finger during a tap
+                // or long-press.
+                if (pageTouch) {
+                    if (toolbarAnimating) resetTopControlsAnimation()
+                    if (!scrollSequenceActive) controlsScrollDelta = 0f
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
                 controlsTouchActive = true
                 controlsHandler.removeCallbacks(controlsScrollEnd)
             }
@@ -4211,6 +4225,16 @@ class BrowserActivity : Activity() {
             }
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    private fun isTouchInsideTopBar(event: MotionEvent): Boolean {
+        if (!::topBar.isInitialized || topBar.visibility != View.VISIBLE) return false
+        val location = IntArray(2)
+        topBar.getLocationOnScreen(location)
+        val x = event.rawX
+        val y = event.rawY
+        return x >= location[0] && x < location[0] + topBar.width &&
+            y >= location[1] && y < location[1] + topBar.height
     }
 
     // ---- Uniq scroll-aware toolbar -------------------------------------------
@@ -4454,6 +4478,10 @@ class BrowserActivity : Activity() {
             topBar.alpha = 1f
         }
         showToolbar()
+        // updateTopControlsState intentionally no-ops when the toolbar is already at its
+        // target. Re-apply the endpoint anyway because pageArea may have just received a
+        // newly attached WebView whose translation is still the default zero.
+        applyTopControlsOffset(topControlsOffset)
     }
 
     private fun applyToolbarDelta(delta: Double) {
