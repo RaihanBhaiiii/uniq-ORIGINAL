@@ -10,6 +10,7 @@ import android.os.Looper
 import android.widget.FrameLayout
 import android.widget.ImageView
 import com.uniqbrowser.BrowserActivity
+import com.uniqbrowser.R
 import com.uniqbrowser.sync.ProfileStore
 
 /** Brief branded launch screen that always hands off to the browser promptly. */
