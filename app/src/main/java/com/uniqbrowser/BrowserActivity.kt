@@ -258,29 +258,13 @@ class BrowserActivity : Activity() {
     private var topBarHeight = 0
     private var toolbarHidden = false
     private var pageImmersive = false
+    private var toolbarAnimator: ValueAnimator? = null
     private var toolbarAnimating = false
-    // Top controls, exactly as Chromium keeps them: the offset is 0 while the bar is fully
-    // shown and -topBarHeight once it is gone.
-    private var topControlsOffset = 0f
-    // Resting inset bookkeeping. The page itself stays full-height; only its translation
-    // changes while the bar moves, which prevents a blank tail below the WebView.
-    private var controlsBasePadding = 0
-    private var controlsScrollBeginOffset = 0f
-    private var controlsScrollDelta = 0f
-    // TopControlsState in Chromium: 0 = both (free to hide or show), 1 = shown (a scroll
-    // that would hide it is refused), 2 = hidden (a scroll that would show it is refused).
-    private var controlsPermittedState = 0
-    private var controlsAnimation: ValueAnimator? = null
-    private var controlsAnimationTarget: Float? = null
-    // Bumped for every animation so a cancelled animator cannot write a stale offset.
-    private var controlsAnimationId = 0
-    private var scrollSequenceActive = false
-    private val controlsHandler = Handler(Looper.getMainLooper())
-    private val controlsScrollEnd = Runnable { endScrollSequence() }
+    // Bumped for every chrome slide so a cancelled animator's end callback cannot settle
+    // the bar after a newer slide has taken over.
+    private var toolbarTransitionId = 0
+    private var hideAccum = 0
     private var ignoreTopReset = false
-    private var controlsTouchActive = false
-    private var controlsSuppressScrollUntil = 0L
-    private var lastInnerScrollAt = 0L
     private var activeOverlay: View? = null
     private var forceUpdateOverlay: View? = null
     private var forceUpdateInfo: AppUpdateInfo? = null
@@ -905,7 +889,6 @@ class BrowserActivity : Activity() {
                 // Installed site: show the page only, with no browser chrome.
                 topBar.visibility = View.GONE
                 topBarHeight = 0
-                controlsBasePadding = 0
                 pageArea.setPadding(0, 0, 0, 0)
                 suggestPanel.visibility = View.GONE
             }
@@ -918,9 +901,7 @@ class BrowserActivity : Activity() {
             val height = topBar.height
             if (height > 0 && height != topBarHeight) {
                 topBar.post {
-                    if (!::topBar.isInitialized || toolbarAnimating ||
-                        scrollSequenceActive || controlsTouchActive
-                    ) return@post
+                    if (!::topBar.isInitialized || toolbarAnimating) return@post
                     settleChrome()
                 }
             }
@@ -3028,7 +3009,7 @@ class BrowserActivity : Activity() {
                 }
                 if (!pullRevealOnly && pullDistance > dp(24)) {
                     // The indicator starts under the bar's visible bottom edge.
-                    val base = topBarHeight.toFloat() + topControlsOffset
+                    val base = topBarHeight.toFloat() + topBar.translationY
                     MotionKit.elasticPull(indicator, pullDistance - dp(18), base, dp(70).toFloat())
                 }
             }
@@ -4201,338 +4182,170 @@ class BrowserActivity : Activity() {
         web.goBack()
     }
 
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                val pageTouch = !isTouchInsideTopBar(ev)
-                controlsTouchActive = pageTouch
-                controlsHandler.removeCallbacks(controlsScrollEnd)
-                // A new page gesture owns the chrome from this point. Stop an older settle
-                // at its current offset instead of letting it fight the finger during a tap
-                // or long-press.
-                if (pageTouch) {
-                    // A real touch gesture starts. Any pending document-start scroll reset
-                    // bookkeeping no longer applies, so the user's first scroll is not lost.
-                    ignoreTopReset = false
-                    if (toolbarAnimating) resetTopControlsAnimation()
-                    if (!scrollSequenceActive) controlsScrollDelta = 0f
-                }
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                controlsTouchActive = true
-                controlsHandler.removeCallbacks(controlsScrollEnd)
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                controlsTouchActive = false
-                if (scrollSequenceActive) {
-                    scheduleScrollEnd()
-                } else if (!toolbarAnimating && ::topBar.isInitialized && controlsHeight > 0f &&
-                    topControlsOffset != 0f && topControlsOffset != -controlsHeight
-                ) {
-                    // A tap stopped a settle animation halfway. Finish the slide to the
-                    // nearer endpoint so the bar never rests half-visible.
-                    setupAnimation(topControlsOffset > -controlsHeight * toolbarSettleFraction)
-                }
-            }
-        }
-        return super.dispatchTouchEvent(ev)
-    }
-
-    private fun isTouchInsideTopBar(event: MotionEvent): Boolean {
-        if (!::topBar.isInitialized || topBar.visibility != View.VISIBLE) return false
-        val location = IntArray(2)
-        topBar.getLocationOnScreen(location)
-        val x = event.rawX
-        val y = event.rawY
-        return x >= location[0] && x < location[0] + topBar.width &&
-            y >= location[1] && y < location[1] + topBar.height
-    }
-
     // ---- Uniq scroll-aware toolbar -------------------------------------------
     // The app owns the hide/reveal policy. The bar follows the page during the gesture,
     // then settles after scrolling pauses; page gestures remain untouched.
-    private val toolbarSettleDurationMs = 180L
-    private val toolbarHideDistancePx: Float
-        get() = dp(56).toFloat()
-    private val toolbarShowDistancePx: Float
-        get() = dp(24).toFloat()
-    private val toolbarSettleFraction = 0.5f
-
-    private val controlsHeight: Float
-        get() = topBarHeight.toFloat()
-
     private fun attachScrollHide(view: View) {
         view.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
-            if (topBarHeight == 0 || !::topBar.isInitialized) return@setOnScrollChangeListener
+            if (topBarHeight == 0 || toolbarAnimating) return@setOnScrollChangeListener
             if (ignoreTopReset) {
                 // The first scroll report after a document starts is the page setting its
                 // own offset (a restored position, a jump to an anchor), never a gesture:
                 // it must not count towards hiding or revealing the bar.
                 ignoreTopReset = false
+                hideAccum = 0
                 return@setOnScrollChangeListener
             }
-            val delta = scrollY - oldScrollY
-            if (delta != 0) onPageScroll(delta.toFloat(), atTop = scrollY <= 0)
-        }
-    }
-
-    // Every scroll path ends here. Positive deltas move deeper into the page; negative
-    // deltas move back toward its beginning.
-    private fun onPageScroll(delta: Float, atTop: Boolean) {
-        if (topBarHeight == 0 || !::topBar.isInitialized) return
-        if (fullscreenHolder != null || pageImmersive) return
-        if (android.os.SystemClock.uptimeMillis() < controlsSuppressScrollUntil) return
-        if (toolbarAnimating && !controlsTouchActive) return
-        if (!::address.isInitialized) return
-        // Screens that own the bar keep it out of the scroll path: the keyboard is up, a
-        // panel is open, the find row is showing or the account page replaced the browser.
-        if (address.hasFocus() || activeOverlay != null || accountPageView != null) return
-        if (findBar != null) return
-        if (atTop) {
-            // The page has nowhere to scroll up to, so the bar is shown and stays shown.
-            updateTopControlsState(permitted = 1, shown = true, animate = true)
-            return
-        }
-        // Away from the top the bar is free again, so scrolling can hide it.
-        controlsPermittedState = 0
-        beginScrollSequence()
-        controlsScrollDelta += delta
-        // Follow the finger/fling immediately. Translation keeps the WebView layout stable;
-        // the page inset is reconciled only after the bar reaches a resting position.
-        setControlsTopOffset(controlsScrollBeginOffset - controlsScrollDelta)
-        if (topControlsOffset >= 0f && controlsScrollDelta < 0f) {
-            // The bar reached its fully shown position. Treat this as a new baseline, the
-            // way Chromium's TopControlsManager does, so a downward scroll from here hides
-            // the bar at once instead of undoing the whole upward gesture first.
-            controlsScrollBeginOffset = 0f
-            controlsScrollDelta = 0f
-        }
-        scheduleScrollEnd()
-    }
-
-    private fun beginScrollSequence() {
-        if (scrollSequenceActive) return
-        scrollSequenceActive = true
-        scrollBegin()
-    }
-
-    // A real gesture ends on a finger lift, a fling ends when the scroll events go quiet.
-    // Waiting for the quiet covers both, so the bar always settles.
-    private fun scheduleScrollEnd() {
-        controlsHandler.removeCallbacks(controlsScrollEnd)
-        if (!controlsTouchActive) {
-            controlsHandler.postDelayed(controlsScrollEnd, 130L)
-        }
-    }
-
-    private fun endScrollSequence() {
-        if (!scrollSequenceActive || controlsTouchActive) return
-        scrollSequenceActive = false
-        scrollEnd()
-    }
-
-    private fun scrollBegin() {
-        resetTopControlsAnimation()
-        controlsScrollDelta = 0f
-        controlsScrollBeginOffset = topControlsOffset
-        // Keep layout stable while the user is actively scrolling.
-        controlsBasePadding = if (toolbarHidden) 0 else topBarHeight
-    }
-
-    // Settle the bar from Uniq's own direction-and-distance rule. A short accidental
-    // scroll does not toggle chrome; scrolling up reveals it sooner than scrolling down hides it.
-    private fun scrollEnd() = startAnimationIfNecessary()
-
-    private fun startAnimationIfNecessary() {
-        if (controlsHeight <= 0f) return
-        val distance = controlsScrollDelta
-        val midpoint = -controlsHeight * toolbarSettleFraction
-        val show = when {
-            distance <= -toolbarShowDistancePx -> true
-            distance >= toolbarHideDistancePx -> false
-            // Never leave the bar half-visible after a short drag or the tail of a fling.
-            else -> topControlsOffset > midpoint
-        }
-        val target = if (show) 0f else -controlsHeight
-        if (target != topControlsOffset) setupAnimation(show)
-    }
-
-    // Clamp the toolbar's animated offset to its own travel range.
-    private fun setControlsTopOffset(offset: Float) {
-        val height = controlsHeight
-        if (height <= 0f) return
-        val clamped = offset.coerceIn(-height, 0f)
-        if (clamped == topControlsOffset) return
-        applyTopControlsOffset(clamped)
-    }
-
-    // The only place that writes the bar's translation or the page's visible top edge, so
-    // the two can never disagree.
-    private fun applyPageAreaPadding(topPadding: Int) {
-        if (!::pageArea.isInitialized) return
-        // Do not use a top padding inset here. A match-parent WebView measured inside a
-        // padded FrameLayout becomes shorter by that inset; translating that shorter view
-        // upward exposes a blank strip at the bottom while the toolbar hides.
-        if (pageArea.paddingTop != 0 || pageArea.paddingBottom != 0) {
-            controlsSuppressScrollUntil = android.os.SystemClock.uptimeMillis() + 100L
-            pageArea.setPadding(0, 0, 0, 0)
-        }
-    }
-
-    private fun applyTopControlsOffset(offset: Float) {
-        if (!::topBar.isInitialized || !::pageArea.isInitialized) return
-        val height = controlsHeight
-        if (height <= 0f) return
-        topControlsOffset = offset
-        if (standaloneMode || fullscreenHolder != null) return
-        topBar.translationY = offset
-        val page = pageArea.getChildAt(0)
-        // Keep the page's top edge glued to the bar's visible bottom edge. The page fills
-        // the whole container, so it still covers the bottom edge when translated upward.
-        if (page != null) page.translationY = height + offset
-        toolbarHidden = offset <= -height + 0.5f
-    }
-
-    // Animate to a resting position; scroll callbacks cannot restart an in-flight settle.
-    private fun setupAnimation(show: Boolean) {
-        val height = controlsHeight
-        if (height <= 0f) return
-        val target = if (show) 0f else -height
-        if (target == topControlsOffset) return
-        // Scroll callbacks often request the same endpoint while it is still moving.
-        // Keep that settle running instead of restarting its easing on every callback.
-        if (toolbarAnimating && controlsAnimationTarget == target) return
-        resetTopControlsAnimation()
-        // Keep the resting inset state stable for the whole slide.
-        controlsBasePadding = if (toolbarHidden) 0 else topBarHeight
-        if (!MotionKit.animationsEnabled(this, prefs)) {
-            controlsBasePadding = if (show) topBarHeight else 0
-            applyPageAreaPadding(controlsBasePadding)
-            topControlsOffset = target
-            topBar.translationY = target
-            val page = pageArea.getChildAt(0)
-            if (page != null) page.translationY = if (show) height else 0f
-            toolbarHidden = !show
-            return
-        }
-        controlsAnimationTarget = target
-        val id = controlsAnimationId
-        val from = topControlsOffset
-        toolbarAnimating = true
-        val animator = ValueAnimator.ofFloat(from, target).apply {
-            duration = toolbarSettleDurationMs
-            interpolator = DecelerateInterpolator(1.5f)
-            addUpdateListener { animation ->
-                if (id != controlsAnimationId) return@addUpdateListener
-                setControlsTopOffset(animation.animatedValue as Float)
+            if (::address.isInitialized && address.hasFocus()) {
+                hideAccum = 0
+                showToolbar()
+                return@setOnScrollChangeListener
             }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: android.animation.Animator) {
-                    if (id != controlsAnimationId) return
-                    controlsAnimation = null
-                    controlsAnimationTarget = null
-                    toolbarAnimating = false
-                    // Reconcile to the resting representation without shrinking the page.
-                    controlsBasePadding = if (target == 0f) topBarHeight else 0
-                    applyPageAreaPadding(controlsBasePadding)
-                    topControlsOffset = target
-                    topBar.translationY = target
-                    toolbarHidden = target != 0f
-                    val page = pageArea.getChildAt(0)
-                    if (page != null) page.translationY = if (target == 0f) height else 0f
-                }
-            })
-        }
-        controlsAnimation = animator
-        animator.start()
-    }
-
-    // Invalidate and stop any stale settle animation.
-    private fun resetTopControlsAnimation() {
-        controlsAnimationId++
-        controlsAnimation?.cancel()
-        controlsAnimation = null
-        controlsAnimationTarget = null
-        toolbarAnimating = false
-    }
-
-    // Set the toolbar policy and desired state for navigation and explicit UI actions.
-    private fun updateTopControlsState(permitted: Int, shown: Boolean, animate: Boolean) {
-        controlsPermittedState = permitted
-        val height = controlsHeight
-        if (height <= 0f || !::topBar.isInitialized) return
-        val target = if (shown) 0f else -height
-        if (target == topControlsOffset) return
-        if (animate) setupAnimation(shown) else {
-            resetTopControlsAnimation()
-            controlsBasePadding = if (shown) topBarHeight else 0
-            applyPageAreaPadding(controlsBasePadding)
-            topControlsOffset = target
-            topBar.translationY = target
-            val page = pageArea.getChildAt(0)
-            if (page != null) page.translationY = if (shown) height else 0f
-            toolbarHidden = !shown
+            scrollToolbar(scrollY - oldScrollY, atTop = scrollY <= 0)
         }
     }
 
-    private fun showToolbar() {
-        if (!::topBar.isInitialized || topBarHeight == 0) return
-        updateTopControlsState(permitted = 0, shown = true, animate = true)
+    // One Chrome-style rule for the WebView's own scrolling and for the nested scrollers
+    // reported by CHROME_SCRIPT: a short downward push slides the bar away, reaching the
+    // top or the first upward movement brings it straight back (no long upward flick
+    // needed). Deltas are in page pixels.
+    private fun scrollToolbar(delta: Int, atTop: Boolean) {
+        if (topBarHeight == 0 || toolbarAnimating || fullscreenHolder != null) return
+        if (pageImmersive || !::address.isInitialized || address.hasFocus()) return
+        val revealSlop = dp(4)
+        if (atTop) {
+            hideAccum = 0
+            showToolbar()
+            return
+        }
+        if (delta == 0) return
+        if (toolbarHidden) {
+            // Already collapsed: further downward scrolling keeps it away, and the first
+            // reverse scroll is enough to bring it back.
+            if (delta <= -revealSlop) {
+                hideAccum = 0
+                showToolbar()
+            }
+            return
+        }
+        hideAccum = (hideAccum + delta).coerceIn(-dp(96), dp(96))
+        when {
+            hideAccum >= dp(20) -> hideToolbar()
+            hideAccum <= -revealSlop -> {
+                hideAccum = 0
+                showToolbar()
+            }
+        }
     }
 
-    private fun hideToolbar() {
-        if (!::topBar.isInitialized || topBarHeight == 0) return
-        if (::address.isInitialized && address.hasFocus()) return
-        updateTopControlsState(permitted = 2, shown = false, animate = true)
-    }
+    private fun showToolbar() = setToolbarHidden(false)
 
     // Puts the browser chrome back on screen after a scroll, a new page, an incoming tab
     // or a full-window screen (account page, fullscreen video) left it out of sight.
     // Standalone installs and fullscreen video own their chrome and are left alone.
     private fun revealChrome() {
         if (!::topBar.isInitialized || standaloneMode || fullscreenHolder != null) return
+        hideAccum = 0
         pageImmersive = false
         if (topBar.visibility != View.VISIBLE) {
             topBar.visibility = View.VISIBLE
             topBar.alpha = 1f
         }
-        showToolbar()
-        // updateTopControlsState intentionally no-ops when the toolbar is already at its
-        // target. Re-apply the endpoint anyway because pageArea may have just received a
-        // newly attached WebView whose translation is still the default zero.
-        applyTopControlsOffset(topControlsOffset)
+        if (toolbarHidden) {
+            // Slide it back in rather than snapping it into place.
+            setToolbarHidden(false)
+        } else if (!toolbarAnimating && (topBar.translationY != 0f ||
+                pageArea.getChildAt(0)?.translationY != 0f)) {
+            settleChrome()
+        }
     }
 
-    private fun applyToolbarDelta(delta: Double) {
-        if (delta == 0.0) return
-        lastInnerScrollAt = android.os.SystemClock.uptimeMillis()
-        if (pullTracking) {
-            pullTracking = false
-            pullDistance = 0f
-            hideRefreshIndicator()
-        }
-        // The page script measures CSS pixels; the bar moves in device pixels.
-        onPageScroll((delta * resources.displayMetrics.density).toFloat(), atTop = false)
+    private fun applyToolbarDelta(delta: Int) {
+        scrollToolbar(delta, atTop = false)
     }
 
     private fun setPageImmersive(active: Boolean) {
         if (pageImmersive == active) return
         pageImmersive = active
-        if (active) hideToolbar() else showToolbar()
+        if (active) {
+            hideAccum = 0
+            hideToolbar()
+        } else {
+            showToolbar()
+        }
     }
 
-    // Resting state for the current [toolbarHidden] value, used after a layout change, a
-    // tab switch or a screen swap so the offset and the page inset always agree.
+    private fun hideToolbar() {
+        if (::address.isInitialized && address.hasFocus()) return
+        setToolbarHidden(true)
+    }
+
+    private fun setToolbarHidden(hidden: Boolean) {
+        if (fullscreenHolder != null) return
+        if (toolbarHidden == hidden || topBarHeight == 0) return
+        val page = pageArea.getChildAt(0) ?: return
+        toolbarHidden = hidden
+        hideAccum = 0
+        // Stop a slide that is still running, then start the new one from one clean
+        // state. The bar and the page are driven by the same animator below, so they
+        // can no longer drift apart (the old code used two springs with different
+        // damping, which made the page dip away from the bar).
+        val transition = ++toolbarTransitionId
+        toolbarAnimator?.cancel()
+        toolbarAnimator = null
+        toolbarAnimating = false
+        val height = topBarHeight.toFloat()
+        if (!MotionKit.animationsEnabled(this, prefs)) {
+            page.translationY = 0f
+            settleChrome()
+            return
+        }
+        // The page's reserved strip changes once per slide, at the start of a reveal or
+        // the end of a hide, instead of on every frame. Re-laying out the WebView while
+        // it slid was what made long pages jump as the bar moved. Both views continue
+        // from where they actually are, so reversing mid-slide never snaps backwards.
+        val pageTopOnScreen = pageArea.paddingTop + page.translationY
+        pageArea.setPadding(0, topBarHeight, 0, 0)
+        val fromPage = pageTopOnScreen - height
+        val fromBar = topBar.translationY
+        page.translationY = fromPage
+        toolbarAnimating = true
+        toolbarAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            // Chrome's bar leaves quickly and returns a touch more gently, without
+            // bouncing past the edge of the screen.
+            duration = if (hidden) 180L else 200L
+            interpolator = DecelerateInterpolator(if (hidden) 1.6f else 1.1f)
+            addUpdateListener { animator ->
+                if (transition != toolbarTransitionId) return@addUpdateListener
+                val t = animator.animatedFraction
+                val end = if (hidden) -height else 0f
+                topBar.translationY = fromBar + (end - fromBar) * t
+                page.translationY = fromPage + (end - fromPage) * t
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (transition != toolbarTransitionId) return
+                    toolbarAnimating = false
+                    toolbarAnimator = null
+                    page.translationY = 0f
+                    topBar.translationY = if (toolbarHidden) -height else 0f
+                    pageArea.setPadding(0, if (toolbarHidden) 0 else topBarHeight, 0, 0)
+                }
+            })
+            start()
+        }
+    }
+
+    // Resting state for the current [toolbarHidden] value: the page's top edge sits at
+    // the bar's bottom edge while the bar is shown, and at the top of the screen while
+    // it is hidden. Used whenever no slide is running so padding and offsets never
+    // disagree.
     private fun settleChrome() {
         if (!::topBar.isInitialized || standaloneMode) return
-        resetTopControlsAnimation()
-        scrollSequenceActive = false
-        controlsScrollDelta = 0f
-        if (topBarHeight <= 0) return
-        controlsBasePadding = if (toolbarHidden) 0 else topBarHeight
-        applyPageAreaPadding(controlsBasePadding)
-        applyTopControlsOffset(if (toolbarHidden) -controlsHeight else 0f)
-        controlsScrollBeginOffset = topControlsOffset
+        val height = topBarHeight
+        pageArea.setPadding(0, if (toolbarHidden) 0 else height, 0, 0)
+        pageArea.getChildAt(0)?.translationY = 0f
+        topBar.translationY = if (toolbarHidden) -height.toFloat() else 0f
     }
 
     // Every panel eases in: the scrim fades and the card rises a few dp into place. The
@@ -7493,7 +7306,7 @@ class BrowserActivity : Activity() {
     inner class ChromeBridge {
         @JavascriptInterface
         fun onScrollDelta(delta: Double) {
-            runOnUiThread { applyToolbarDelta(delta) }
+            runOnUiThread { applyToolbarDelta(delta.toInt()) }
         }
 
         @JavascriptInterface
@@ -7820,12 +7633,12 @@ class BrowserActivity : Activity() {
             return
         }
         fullscreenCallback = callback
-        resetTopControlsAnimation()
-        scrollSequenceActive = false
+        toolbarTransitionId++
+        toolbarAnimator?.cancel()
+        toolbarAnimator = null
+        toolbarAnimating = false
         toolbarHidden = false
-        topControlsOffset = 0f
-        controlsBasePadding = 0
-        controlsPermittedState = 0
+        hideAccum = 0
         hideRefreshIndicator()
         topBar.visibility = View.GONE
         topBar.translationY = 0f
@@ -7884,11 +7697,9 @@ class BrowserActivity : Activity() {
             topBar.visibility = if (standaloneMode) View.GONE else View.VISIBLE
             topBar.translationY = 0f
             toolbarHidden = false
-            topControlsOffset = 0f
-            controlsBasePadding = topBarHeight
-            controlsPermittedState = 0
-            applyPageAreaPadding(topBarHeight)
-            pageArea.getChildAt(0)?.translationY = topBarHeight.toFloat()
+            hideAccum = 0
+            if (topBarHeight > 0) pageArea.setPadding(0, topBarHeight, 0, 0)
+            pageArea.getChildAt(0)?.translationY = 0f
         }
         applySystemBars()
     }
@@ -8148,12 +7959,12 @@ class BrowserActivity : Activity() {
     // The account and sign-in screens are full windows of their own: they draw their own
     // headers, so the browser toolbar must not sit above them.
     private fun showFullScreenPage(page: View) {
-        resetTopControlsAnimation()
-        scrollSequenceActive = false
+        toolbarTransitionId++
+        toolbarAnimator?.cancel()
+        toolbarAnimator = null
+        toolbarAnimating = false
         toolbarHidden = false
-        topControlsOffset = 0f
-        controlsBasePadding = 0
-        controlsPermittedState = 0
+        hideAccum = 0
         topBar.translationY = 0f
         topBar.visibility = View.GONE
         window.statusBarColor = bg
@@ -8217,7 +8028,6 @@ class BrowserActivity : Activity() {
         topBar.visibility = if (standaloneMode) View.GONE else View.VISIBLE
         topBar.translationY = 0f
         toolbarHidden = false
-        controlsPermittedState = 0
         settleChrome()
         renderActiveTab()
         if (!standaloneMode && MotionKit.animationsEnabled(this, prefs)) {
