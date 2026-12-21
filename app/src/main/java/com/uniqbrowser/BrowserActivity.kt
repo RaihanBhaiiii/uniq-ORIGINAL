@@ -84,7 +84,6 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.uniqbrowser.sync.BrowserSyncManager
-import com.uniqbrowser.sync.GitHubClient
 import com.uniqbrowser.sync.ProfileStore
 import com.uniqbrowser.sync.ReceivedTab
 import com.uniqbrowser.sync.RemoteDevice
@@ -8666,7 +8665,7 @@ class BrowserActivity : Activity() {
             // the way of the page the code has to be typed into.
             if (shownCode.isNotBlank()) copyToClipboard("GitHub code", shownCode)
             hideOverlay(overlay)
-            openInNewTab(GitHubClient.DEVICE_VERIFICATION_URI)
+            openInNewTab("https://my.telegram.org")
         })
         panel.addView(settingsRow("Cancel", null) {
             manager.cancelDeviceSignIn()
@@ -8676,8 +8675,8 @@ class BrowserActivity : Activity() {
         showOverlay(overlay)
         manager.beginDeviceSignIn(
             onCode = { code ->
-                shownCode = code.userCode
-                codeView.text = code.userCode
+                shownCode = code
+                codeView.text = code
             },
             onDone = {
                 hideOverlay(overlay)
