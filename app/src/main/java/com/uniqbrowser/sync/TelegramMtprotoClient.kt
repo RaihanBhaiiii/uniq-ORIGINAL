@@ -158,7 +158,7 @@ class TelegramMtprotoClient(
     suspend fun postTaggedText(chatId: Long, tag: String, payload: String): Long {
         val body = "$tag\n$payload"
         val content = TdApi.InputMessageText(TdApi.FormattedText(body, emptyArray()), null, false)
-        val sent = sendWithFloodWait(TdApi.SendMessage(chatId, 0L, null, null, null, content)) as TdApi.Message
+        val sent = sendWithFloodWait(TdApi.SendMessage(chatId, null, null, null, null, content)) as TdApi.Message
         return sent.id
     }
 
