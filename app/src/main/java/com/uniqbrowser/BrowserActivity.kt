@@ -834,7 +834,7 @@ class BrowserActivity : Activity() {
             isFocusable = true
             attachPressFeedback(this)
             setOnClickListener {
-                Haptics.toggle(it, prefs)
+                Haptics.toggle(this@BrowserActivity, prefs)
                 showTabSwitcher()
             }
         }
@@ -1274,7 +1274,7 @@ class BrowserActivity : Activity() {
                 contentDescription = entry.title.ifBlank { host }
                 attachPressFeedback(this)
                 setOnClickListener {
-                    Haptics.toggle(it, prefs)
+                    Haptics.toggle(this@BrowserActivity, prefs)
                     navigate(entry.url)
                 }
             }
@@ -1359,7 +1359,7 @@ class BrowserActivity : Activity() {
             contentDescription = "Search or type a URL"
             attachPressFeedback(this)
             setOnClickListener {
-                Haptics.toggle(it, prefs)
+                Haptics.toggle(this@BrowserActivity, prefs)
                 openHomeSearch()
             }
         }
@@ -2104,7 +2104,7 @@ class BrowserActivity : Activity() {
             contentDescription = shortcut.label
             attachPressFeedback(this)
             setOnClickListener {
-                Haptics.toggle(it, prefs)
+                Haptics.toggle(this@BrowserActivity, prefs)
                 navigate(shortcut.url)
             }
             setOnLongClickListener {
@@ -2146,7 +2146,7 @@ class BrowserActivity : Activity() {
             contentDescription = "Add a shortcut"
             attachPressFeedback(this)
             setOnClickListener {
-                Haptics.toggle(it, prefs)
+                Haptics.toggle(this@BrowserActivity, prefs)
                 showShortcutEditor(null)
             }
         }
@@ -4893,7 +4893,7 @@ class BrowserActivity : Activity() {
             isFocusable = true
             attachPressFeedback(this)
             setOnClickListener {
-                Haptics.toggle(it, prefs)
+                Haptics.toggle(this@BrowserActivity, prefs)
                 hideOverlay(overlay)
                 addTab()
             }
@@ -6437,7 +6437,7 @@ class BrowserActivity : Activity() {
             attachPressFeedback(this)
             setOnClickListener {
                 if (enabled) {
-                    Haptics.toggle(it, prefs)
+                    Haptics.toggle(this@BrowserActivity, prefs)
                     action()
                 }
             }
@@ -7516,7 +7516,7 @@ class BrowserActivity : Activity() {
             isFocusable = true
             attachPressFeedback(this)
             setOnClickListener {
-                Haptics.toggle(it, prefs)
+                Haptics.toggle(this@BrowserActivity, prefs)
                 action()
             }
         }
@@ -8255,7 +8255,7 @@ class BrowserActivity : Activity() {
             }
             attachPressFeedback(this)
             setOnClickListener {
-                Haptics.toggle(it, prefs)
+                Haptics.toggle(this@BrowserActivity, prefs)
                 action()
             }
         }
@@ -8309,7 +8309,7 @@ class BrowserActivity : Activity() {
         isFocusable = true
         attachPressFeedback(this)
         setOnClickListener {
-            Haptics.toggle(it, prefs)
+            Haptics.toggle(this@BrowserActivity, prefs)
             action()
         }
     }
@@ -8443,7 +8443,7 @@ class BrowserActivity : Activity() {
             background = circle(if (darkMode) Color.rgb(31, 39, 54) else Color.rgb(241, 244, 250))
             attachPressFeedback(this)
             setOnClickListener {
-                Haptics.toggle(it, prefs)
+                Haptics.toggle(this@BrowserActivity, prefs)
                 action()
             }
         }
@@ -8738,7 +8738,7 @@ class BrowserActivity : Activity() {
         renderCloudSyncBody(body, state)
     }
 
-    private fun renderCloudSyncBody(body: LinearLayout, state: TelegramSyncState) {
+    private fun buildCloudSyncBody(body: LinearLayout, state: TelegramSyncState) {
         body.removeAllViews()
         val danger = Color.rgb(217, 48, 37)
         val successColor = Color.rgb(15, 138, 82)
