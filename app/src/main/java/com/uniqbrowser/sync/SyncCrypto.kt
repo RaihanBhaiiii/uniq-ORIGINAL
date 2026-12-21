@@ -1,74 +1,118 @@
 package com.uniqbrowser.sync
 
-import android.util.Base64
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.security.SecureRandom
+import java.util.Base64
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
-// Passwords are encrypted on the device before they ever reach the gist. The vault is the
-// same construction Web Crypto's PBKDF2 + AES-GCM produce: Base64(salt || iv || ciphertext),
-// with a 256-bit key derived from the user's passphrase. The passphrase itself is never
-// stored and never uploaded, so GitHub only ever sees opaque ciphertext.
+/**
+ * Local-only GZIP + AES-256-GCM encryption derived from the user's Master Password.
+ * Envelope v2: "v2:" + Base64(versionByte(2) || salt(16) || nonce(12) || gcmCiphertext)
+ * Backward-compatible decryption for legacy v1 blobs (Base64(salt(16) || iv(12) || ciphertext)).
+ */
 object SyncCrypto {
+    private const val V2_PREFIX = "v2:"
+    private const val V2_VERSION: Byte = 2
     private const val ITERATIONS = 210_000
     private const val KEY_BITS = 256
     private const val SALT_BYTES = 16
     private const val IV_BYTES = 12
     private const val TAG_BITS = 128
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+
+    private val random = SecureRandom()
 
     fun encrypt(plain: String, passphrase: String): String? {
         if (passphrase.isEmpty()) return null
         return try {
-            val salt = ByteArray(SALT_BYTES).also { SecureRandom().nextBytes(it) }
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, derive(passphrase, salt))
-            val iv = cipher.iv
-            val body = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-            val combined = ByteArray(salt.size + iv.size + body.size)
-            System.arraycopy(salt, 0, combined, 0, salt.size)
-            System.arraycopy(iv, 0, combined, salt.size, iv.size)
-            System.arraycopy(body, 0, combined, salt.size + iv.size, body.size)
-            Base64.encodeToString(combined, Base64.NO_WRAP)
+            val compressed = gzip(plain.toByteArray(Charsets.UTF_8))
+            val salt = ByteArray(SALT_BYTES).also { random.nextBytes(it) }
+            val iv = ByteArray(IV_BYTES).also { random.nextBytes(it) }
+            val key = deriveKey(passphrase, salt)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
+            val ct = cipher.doFinal(compressed)
+
+            val out = ByteArray(1 + salt.size + iv.size + ct.size)
+            out[0] = V2_VERSION
+            System.arraycopy(salt, 0, out, 1, salt.size)
+            System.arraycopy(iv, 0, out, 1 + salt.size, iv.size)
+            System.arraycopy(ct, 0, out, 1 + salt.size + iv.size, ct.size)
+            V2_PREFIX + Base64.getEncoder().encodeToString(out)
         } catch (_: Throwable) {
             null
         }
     }
 
     fun decrypt(blob: String, passphrase: String): String? {
-        if (blob.isBlank() || passphrase.isEmpty()) return null
+        if (passphrase.isEmpty() || blob.isBlank()) return null
+        return if (blob.startsWith(V2_PREFIX)) {
+            decryptV2(blob.removePrefix(V2_PREFIX), passphrase)
+        } else {
+            decryptLegacyV1(blob, passphrase)
+        }
+    }
+
+    private fun decryptV2(b64: String, passphrase: String): String? {
         return try {
-            val combined = Base64.decode(blob, Base64.NO_WRAP)
-            if (combined.size <= SALT_BYTES + IV_BYTES) return null
-            val salt = combined.copyOfRange(0, SALT_BYTES)
-            val iv = combined.copyOfRange(SALT_BYTES, SALT_BYTES + IV_BYTES)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(
-                Cipher.DECRYPT_MODE,
-                derive(passphrase, salt),
-                GCMParameterSpec(TAG_BITS, iv)
-            )
-            String(
-                cipher.doFinal(combined, SALT_BYTES + IV_BYTES, combined.size - SALT_BYTES - IV_BYTES),
-                Charsets.UTF_8
-            )
+            val raw = Base64.getDecoder().decode(b64)
+            if (raw.size <= 1 + SALT_BYTES + IV_BYTES || raw[0] != V2_VERSION) return null
+            val salt = raw.copyOfRange(1, 1 + SALT_BYTES)
+            val iv = raw.copyOfRange(1 + SALT_BYTES, 1 + SALT_BYTES + IV_BYTES)
+            val ct = raw.copyOfRange(1 + SALT_BYTES + IV_BYTES, raw.size)
+            val key = deriveKey(passphrase, salt)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
+            val compressed = cipher.doFinal(ct)
+            String(gunzip(compressed), Charsets.UTF_8)
         } catch (_: Throwable) {
             null
         }
     }
 
-    private fun derive(passphrase: String, salt: ByteArray): SecretKeySpec {
-        // PBKDF2WithHmacSHA256 exists from API 26; Android 7 devices fall back to the
-        // SHA-1 variant. Mixing the two across devices only affects the oldest phones, and
-        // the salt is carried with each vault so decryption stays self-describing.
-        val secret = try {
+    private fun decryptLegacyV1(b64: String, passphrase: String): String? {
+        return try {
+            val raw = Base64.getDecoder().decode(b64)
+            if (raw.size <= SALT_BYTES + IV_BYTES) return null
+            val salt = raw.copyOfRange(0, SALT_BYTES)
+            val iv = raw.copyOfRange(SALT_BYTES, SALT_BYTES + IV_BYTES)
+            val ct = raw.copyOfRange(SALT_BYTES + IV_BYTES, raw.size)
+            val key = deriveKey(passphrase, salt)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun deriveKey(passphrase: String, salt: ByteArray): SecretKeySpec {
+        val factory = try {
             SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
         } catch (_: Throwable) {
             SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1")
         }
         val spec = PBEKeySpec(passphrase.toCharArray(), salt, ITERATIONS, KEY_BITS)
-        return SecretKeySpec(secret.generateSecret(spec).encoded, "AES")
+        return SecretKeySpec(factory.generateSecret(spec).encoded, "AES")
+    }
+
+    private fun gzip(bytes: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { it.write(bytes) }
+        return out.toByteArray()
+    }
+
+    private fun gunzip(bytes: ByteArray): ByteArray {
+        val input = ByteArrayInputStream(bytes)
+        val out = ByteArrayOutputStream()
+        GZIPInputStream(input).use { it.copyTo(out) }
+        return out.toByteArray()
     }
 }
