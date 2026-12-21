@@ -75,4 +75,5 @@ dependencies {
     // R8: okio references javax.annotation.Nullable; jsr305 provides it.
     implementation("com.google.code.findbugs:jsr305:3.0.2")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
