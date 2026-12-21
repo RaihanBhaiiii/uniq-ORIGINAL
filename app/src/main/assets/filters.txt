@@ -1,7 +1,6 @@
-! Brave-maintained network filter snapshot from brave/adblock-rust commit 1108c61472dd5a29ae56388ee936048c4fe5a69f.
+! Brave-maintained network filter snapshot from brave/adblock-rust commit 83fce661ff1ee4f2b04fa20c8c00ff00df12bbe5.
 ! This build intentionally includes no uBlock Origin code or filter lists.
 
-! ---- brave-main-list.txt ----
 ! Title: uBlock filters
 ! Last modified: %timestamp%
 ! Expires: 5 days
@@ -196952,7 +196951,6 @@ tiktok.com##+js(set-local-storage-item, /__tea_cache_events_.*/, $remove$)
 ! Merge in resource-abuse.txt
 !#include resource-abuse.txt
 
-! ---- brave-unbreak.txt ----
 ||ntv.io^$third-party
 @@||adm.fwmrm.net^*/AdManager.js$domain=msnbc.com|sky.com|cnbc.com
 ||novately.com^$third-party
@@ -197172,7 +197170,6 @@ tiktok.com##+js(set-local-storage-item, /__tea_cache_events_.*/, $remove$)
 @@||duckduckgo.com/m.js
 @@||duckduckgo.com/share/spice/amazon/
 
-! ---- brave-coin-miners.txt ----
 [Adblock Plus 2.0]
 !-------------------------------------------------------------------------------
 ! Title: NoCoin Filter List

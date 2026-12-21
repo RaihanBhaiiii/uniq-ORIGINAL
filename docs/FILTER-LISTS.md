@@ -1,6 +1,6 @@
 # Filter-list attribution
 
-This build uses Brave-maintained filter data from `brave/adblock-rust` at commit `1108c61472dd5a29ae56388ee936048c4fe5a69f` (snapshot date 2026-11-22):
+This build uses Brave-maintained filter data from `brave/adblock-rust` at commit `83fce661ff1ee4f2b04fa20c8c00ff00df12bbe5` (snapshot date 2026-11-11):
 
 - `data/brave/brave-main-list.txt` — Brave's combined default ad-block and privacy rules.
 - `data/brave/brave-unbreak.txt` — Brave compatibility exceptions.

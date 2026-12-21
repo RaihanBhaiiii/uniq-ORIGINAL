@@ -5,9 +5,9 @@ const GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token";
 // Bumping the filter snapshot is a one-line change here plus a redeploy: the app only accepts
 // rules from this host, verifies them against the SHA-256 the manifest reports, and keeps using
 // the copy bundled in the APK until a verified download has been accepted by the engine.
-const FILTER_COMMIT = "1108c61472dd5a29ae56388ee936048c4fe5a69f";
-const FILTER_SNAPSHOT_DATE = "2026-11-22";
-const FILTER_VERSION = 1;
+const FILTER_COMMIT = "83fce661ff1ee4f2b04fa20c8c00ff00df12bbe5";
+const FILTER_SNAPSHOT_DATE = "2026-11-11";
+const FILTER_VERSION = 2;
 const FILTER_BASE = `https://raw.githubusercontent.com/brave/adblock-rust/${FILTER_COMMIT}/data/brave`;
 const FILTER_SOURCES = ["brave-main-list.txt", "brave-unbreak.txt", "coin-miners.txt"];
 const FILTER_CACHE_SECONDS = 6 * 60 * 60;
