@@ -272,6 +272,7 @@ class BrowserActivity : Activity() {
     // that would hide it is refused), 2 = hidden (a scroll that would show it is refused).
     private var controlsPermittedState = 0
     private var controlsAnimation: ValueAnimator? = null
+    private var controlsAnimationTarget: Float? = null
     // Bumped for every animation so a cancelled animator cannot write a stale offset.
     private var controlsAnimationId = 0
     private var scrollSequenceActive = false
@@ -4386,6 +4387,9 @@ class BrowserActivity : Activity() {
         if (height <= 0f) return
         val target = if (show) 0f else -height
         if (target == topControlsOffset) return
+        // Scroll callbacks often request the same endpoint while it is still moving.
+        // Keep that settle running instead of restarting its easing on every callback.
+        if (toolbarAnimating && controlsAnimationTarget == target) return
         resetTopControlsAnimation()
         // Freeze the padding for the whole slide; it is reconciled once at the end.
         controlsBasePadding = pageArea.paddingTop
@@ -4399,6 +4403,7 @@ class BrowserActivity : Activity() {
             toolbarHidden = !show
             return
         }
+        controlsAnimationTarget = target
         val id = controlsAnimationId
         val from = topControlsOffset
         toolbarAnimating = true
@@ -4414,6 +4419,7 @@ class BrowserActivity : Activity() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     if (id != controlsAnimationId) return
                     controlsAnimation = null
+                    controlsAnimationTarget = null
                     toolbarAnimating = false
                     // Reconcile to the resting representation: padding carries the position,
                     // translations go back to zero, with no per-frame re-layout.
@@ -4435,6 +4441,7 @@ class BrowserActivity : Activity() {
         controlsAnimationId++
         controlsAnimation?.cancel()
         controlsAnimation = null
+        controlsAnimationTarget = null
         toolbarAnimating = false
     }
 
