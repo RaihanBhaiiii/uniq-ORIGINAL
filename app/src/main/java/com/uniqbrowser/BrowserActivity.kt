@@ -265,6 +265,7 @@ class BrowserActivity : Activity() {
     private var toolbarTransitionId = 0
     private var hideAccum = 0
     private var ignoreTopReset = false
+    private var lastInnerScrollAt = 0L
     private var activeOverlay: View? = null
     private var forceUpdateOverlay: View? = null
     private var forceUpdateInfo: AppUpdateInfo? = null
