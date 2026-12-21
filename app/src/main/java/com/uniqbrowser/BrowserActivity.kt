@@ -4215,13 +4215,14 @@ class BrowserActivity : Activity() {
     }
 
     // ---- Uniq scroll-aware toolbar -------------------------------------------
-    // The app owns the hide/reveal policy. It measures scroll direction and distance,
-    // then settles the bar after scrolling pauses; page gestures remain untouched.
+    // The app owns the hide/reveal policy. The bar follows the page during the gesture,
+    // then settles after scrolling pauses; page gestures remain untouched.
     private val toolbarSettleDurationMs = 180L
     private val toolbarHideDistancePx: Float
         get() = dp(56).toFloat()
     private val toolbarShowDistancePx: Float
         get() = dp(24).toFloat()
+    private val toolbarSettleFraction = 0.5f
 
     private val controlsHeight: Float
         get() = topBarHeight.toFloat()
@@ -4262,6 +4263,9 @@ class BrowserActivity : Activity() {
         controlsPermittedState = 0
         beginScrollSequence()
         controlsScrollDelta += delta
+        // Follow the finger/fling immediately. Translation keeps the WebView layout stable;
+        // the page inset is reconciled only after the bar reaches a resting position.
+        setControlsTopOffset(controlsScrollBeginOffset - controlsScrollDelta)
         scheduleScrollEnd()
     }
 
@@ -4301,12 +4305,15 @@ class BrowserActivity : Activity() {
     private fun startAnimationIfNecessary() {
         if (controlsHeight <= 0f) return
         val distance = controlsScrollDelta
+        val midpoint = -controlsHeight * toolbarSettleFraction
         val show = when {
             distance <= -toolbarShowDistancePx -> true
             distance >= toolbarHideDistancePx -> false
-            else -> return
+            // Never leave the bar half-visible after a short drag or the tail of a fling.
+            else -> topControlsOffset > midpoint
         }
-        if (show != !toolbarHidden) setupAnimation(show)
+        val target = if (show) 0f else -controlsHeight
+        if (target != topControlsOffset) setupAnimation(show)
     }
 
     // Clamp the toolbar's animated offset to its own travel range.
